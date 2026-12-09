@@ -12,6 +12,8 @@ let package = Package(
         .library(name: "Models", targets: ["Models"]),
         .library(name: "Actions", targets: ["Actions"]),
         .library(name: "Evals", targets: ["Evals"]),
+        .library(name: "DesignSystem", targets: ["DesignSystem"]),
+        .library(name: "AppUI", targets: ["AppUI"]),
         .library(name: "Docs", targets: ["Docs"])
     ],
     dependencies: [
@@ -20,7 +22,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "App",
-            dependencies: ["Engine", "Models", "Actions"],
+            dependencies: ["Engine", "Models", "Actions", "AppUI", "DesignSystem"],
             path: "App"
         ),
         .target(
@@ -43,6 +45,15 @@ let package = Package(
             name: "Evals",
             dependencies: ["Engine"],
             path: "Evals"
+        ),
+        .target(
+            name: "DesignSystem",
+            path: "DesignSystem"
+        ),
+        .target(
+            name: "AppUI",
+            dependencies: ["Engine", "DesignSystem"],
+            path: "AppUI"
         ),
         .target(
             name: "Docs",

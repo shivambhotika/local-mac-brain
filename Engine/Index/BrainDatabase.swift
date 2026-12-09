@@ -116,6 +116,38 @@ public final class BrainDatabase: @unchecked Sendable {
         }
     }
 
+    /// Records a NetworkGate audit event (Settings -> Network live log).
+    public func recordNetworkEvent(_ event: NetworkEvent) throws {
+        try insertNetworkEvent(
+            id: event.id,
+            occurredAt: event.occurredAt,
+            purpose: event.purpose.rawValue,
+            host: event.host,
+            outcome: event.outcome.rawValue,
+            byteCount: event.byteCount
+        )
+    }
+
+    /// Most recent network events, newest first.
+    public func recentNetworkEvents(limit: Int = 100) throws -> [NetworkEvent] {
+        try queue.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM network_events ORDER BY occurred_at DESC LIMIT ?",
+                arguments: [limit]
+            ).map { row in
+                NetworkEvent(
+                    id: row["id"],
+                    occurredAt: row["occurred_at"],
+                    purpose: NetworkPurpose(rawValue: row["purpose"]) ?? .updateCheck,
+                    host: row["host"],
+                    outcome: NetworkEventOutcome(rawValue: row["outcome"]) ?? .deniedPurpose,
+                    byteCount: row["byte_count"]
+                )
+            }
+        }
+    }
+
     public func pragmaValues() throws -> (journalMode: String, autoVacuum: Int, foreignKeys: Int) {
         try queue.read { db in
             (

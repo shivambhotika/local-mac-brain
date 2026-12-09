@@ -588,6 +588,42 @@ public final class ActionLedger: @unchecked Sendable {
     // MARK: - Undo
 
     /// Analyzes a batch for the undo sheet without changing anything on disk (DESIGN.md §6).
+    /// One batch in the History view.
+    public struct BatchSummary: Equatable, Sendable {
+        public let id: String
+        public let intentDescription: String
+        public let createdAt: Double
+        public let entryCount: Int
+        public let isReverted: Bool
+    }
+
+    /// Recent batches, newest first, for History.
+    public func recentBatches(limit: Int = 50) throws -> [BatchSummary] {
+        try database.queue.read { db in
+            try Row.fetchAll(
+                db,
+                sql: """
+                    SELECT b.id, b.intent_description, b.applied_at, b.is_reverted,
+                           COUNT(e.id) AS entry_count
+                    FROM ledger_batches b
+                    LEFT JOIN ledger_entries e ON e.batch_id = b.id AND e.operation_type IN ('move', 'trash', 'content_change')
+                    GROUP BY b.id
+                    ORDER BY b.applied_at DESC
+                    LIMIT ?
+                    """,
+                arguments: [limit]
+            ).map { row in
+                BatchSummary(
+                    id: row["id"],
+                    intentDescription: row["intent_description"],
+                    createdAt: row["applied_at"],
+                    entryCount: row["entry_count"],
+                    isReverted: (row["is_reverted"] as Int) != 0
+                )
+            }
+        }
+    }
+
     public func planUndo(batchID: UUID) throws -> UndoPlan {
         let entries = try pendingUndoableEntries(batchID: batchID)
         var plans: [UndoEntryPlan] = []
