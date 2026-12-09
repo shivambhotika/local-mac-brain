@@ -300,3 +300,32 @@ struct IndexingChainTests {
         #expect(!hits.contains("garden.txt"))
     }
 }
+
+@Suite("Vector store")
+struct VectorStoreTests {
+    @Test("INT8 vectors round-trip and KNN orders by distance")
+    func knn() throws {
+        let database = try BrainDatabase.inMemory()
+        let store = VectorStore(database: database)
+        // vec0 is strict about dimensional shape: this probe doubles as the proof
+        // that the vendored sqlite-vec build really indexes int8 vectors.
+        var near = [Int8](repeating: 0, count: 512)
+        near[0] = 10
+        var far = [Int8](repeating: 0, count: 512)
+        far[0] = -120
+        far[1] = 100
+        try store.insert(chunkID: "near-chunk", embedding: near)
+        try store.insert(chunkID: "far-chunk", embedding: far)
+
+        var query = [Int8](repeating: 0, count: 512)
+        query[0] = 9
+        let neighbors = try store.nearest(to: query, k: 2)
+        #expect(neighbors.count == 2)
+        #expect(neighbors.first?.chunkID == "near-chunk")
+        #expect(neighbors.first?.distance ?? 1 < neighbors.last?.distance ?? 0)
+        #expect((try store.count()) == 2)
+
+        try store.deleteEmbeddings(forChunkIDs: ["near-chunk"])
+        #expect((try store.count()) == 1)
+    }
+}
