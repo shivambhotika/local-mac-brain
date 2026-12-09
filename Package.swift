@@ -21,6 +21,11 @@ let package = Package(
     ],
     targets: [
         .executableTarget(
+            name: "ScreenshotTool",
+            dependencies: ["AppUI", "DesignSystem", "Engine"],
+            path: "ScreenshotTool"
+        ),
+        .executableTarget(
             name: "App",
             dependencies: ["Engine", "Models", "Actions", "AppUI", "DesignSystem"],
             path: "App"

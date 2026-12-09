@@ -12,3 +12,55 @@ Log each open question or decision here with a date, the question, the options, 
 | 2026-12-09 | How can a half-finished batch always be undone if the throwing API never returns its batch ID? | Every failure after batch creation is wrapped in `LedgerError.batchOperationFailed(batchID:operation:underlying:)`, which carries the batch ID as a string. Validation errors before batch creation are unchanged because no batch exists yet. |
 | 2026-12-09 | Can the static network audit distinguish local vs remote URLs for `String(contentsOf:)` / `Data(contentsOf:)`? | No, not reliably. Both initializers silently accept remote URLs, so the audit bans them outright in production sources outside `NetworkGate.swift` (tests are exempt). The audit also covers URLSession/NSURLConnection, Network.framework (import Network, NWConnection, NWListener, NWBrowser, NWEndpoint, NWPath, NWHostEndpoint), CFNetwork/CFStream/CFHTTPMessage/CFSocket, and BSD socket calls (socket/connect/sendto/recvfrom). |
 | 2026-12-09 | Trash-crash recovery scans the Trash by inode. Can tests scan the real `~/.Trash`? | No: `~/.Trash` is protected by macOS privacy controls (TCC) and the scan is not testable in a plain test runner. `ActionLedger` therefore accepts a `trashScanRootOverride` (production default remains `~/.Trash`); crash-recovery tests use a simulated Trash inside the temporary workspace, which also keeps tests from touching anything outside temporary directories. The production app will need the appropriate file-access permission for real crash recovery, and multi-volume `.Trashes` lookup is deferred to a later milestone. |
+
+## Milestone 2 decisions (Dec 2026)
+
+### Rename
+- Product renamed to Dowse throughout user-facing surfaces; package name, bundle ID
+  `com.dowsemac.Dowse`, docs and README updated. Repo folder stays `local-mac-brain`
+  per PRODUCT_DECISIONS §1.
+
+### Phase A bug-fix notes (addenda)
+- Completion flushing: mid-batch failures now flush buffered completion entries before
+  rethrowing. Discovered because the same-file-twice trash test lost its first
+  completion when `captureFileIdentity` threw outside the per-file do/catch.
+- Registration performance: security-scoped bookmark creation was the dominant cost
+  in bulk registration (~0.5 ms per file) and `upsertVolume` ran per file instead of
+  per volume. Bookmarks are now created lazily (they remain a matching layer when
+  present), volumes are upserted once per batch, matching is bulk in-memory with two
+  indexed queries, and stat(2) replaces per-file resourceValues. 10k files register
+  in well under 2 s. Creation-date comparisons use 1 ms tolerance because stat
+  birthtimes and resourceValues round differently through SQLite REALs.
+- DMG tests (APFS volumes via hdiutil) verify same-volume `.dowse-snapshots` and
+  external-volume trash/undo; they silently skip if hdiutil is unavailable.
+
+### Phase C packaging
+- XcodeGen (2.46.0, already installed) generates `Dowse.xcodeproj` from `project.yml`.
+  The app target compiles the same `App/` sources as the SPM executable and links the
+  SPM package products, so `swift build`/`swift test` remain the CI source of truth
+  and xcodebuild produces the shippable bundle. `xcodebuild` BUILD SUCCEEDED.
+- Ad-hoc signing (`CODE_SIGN_IDENTITY: "-"")`) until the Developer ID account exists,
+  per PRODUCT_DECISIONS §4. LSUIElement = true: Dowse is a menu bar agent.
+- The icon is rasterised from `Docs/design/icon.svg` with qlmanage/sips into the full
+  macOS asset catalog; the menu bar glyph is a monochrome template rendering of the
+  gold line and dot at 18 pt.
+- PRODUCT_DECISIONS §4 mentions XcodeGen under "Milestone 3" while DEVIN_PROMPT_M2 and
+  BUGS.md bug 12 put it in Milestone 2; the M2 prompt is the direct instruction, so
+  XcodeGen landed here.
+
+### Phase D screens
+- All views live in the SPM `AppUI` library target so CI compiles them and tests can
+  exercise them; `DesignSystem` is a separate target with the §2/§3/§9 tokens.
+- `Docs/design/rendered/` holds offscreen renders of every screen in light and dark,
+  produced by the `ScreenshotTool` executable target. The NavigationSplitView sidebar
+  column does not expand in offscreen renders — a harness artifact, not a layout bug.
+- Command Bar open <150 ms warm: the panel and hosting view are created once and
+  reused (`CommandBarController` keeps the panel alive), so toggling is a fade-in of
+  an already-laid-out view. This is structural rather than separately benchmarked.
+- Lexical search returns in <50 ms on a 50k-file index (test `lexicalSearchIsFastOnLargeIndex`).
+- First run is presented as a sheet over the main window until `hasCompletedFirstRun`
+  is set; hotkey conflict detection uses Carbon registration failure and falls back
+  to ⌃⌥Space, with the full conflict UI in FirstRunView.
+- Ask mode (`?`) and Do mode (`>`) currently render the mode chip and shell; retrieval
+  and dry-run execution are Milestone 3 features (models/indexer), so those views are
+  structural placeholders wired for mode switching only.

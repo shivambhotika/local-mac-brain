@@ -147,6 +147,15 @@ public struct CleanupRowItem: Identifiable, Equatable {
     public let copies: Int
     public let sizeText: String
     public var isSelected: Bool
+
+    public init(id: String, name: String, keptCopy: String, copies: Int, sizeText: String, isSelected: Bool) {
+        self.id = id
+        self.name = name
+        self.keptCopy = keptCopy
+        self.copies = copies
+        self.sizeText = sizeText
+        self.isSelected = isSelected
+    }
 }
 
 /// Cleanup view: summary tiles, table with checkboxes, undo strip, bottom action bar.

@@ -119,6 +119,10 @@ public final class CommandBarController {
 public struct FilterToken: Equatable, Identifiable {
     public let id = UUID()
     public let label: String
+
+    public init(label: String) {
+        self.label = label
+    }
 }
 
 /// One row in the results list — file results plus "Do" actions share the row shape.
