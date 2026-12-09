@@ -25,7 +25,11 @@ public final class DowseAppState: ObservableObject {
     public let database: BrainDatabase
     public let ledger: ActionLedger
     let searchEngine: SearchEngine
+    let hybridSearch: HybridSearch
+    let coordinator: IndexingCoordinator
+    let embeddings: any EmbeddingProvider
     var networkGate: NetworkGate?
+    @Published var hybridResults: [HybridSearch.Result] = []
 
     /// - Parameter storageRoot: where the database and snapshots live. Pass a temporary
     ///   folder in fixture capture mode so real user data is never touched.
@@ -42,6 +46,17 @@ public final class DowseAppState: ObservableObject {
         self.database = database
         self.ledger = ActionLedger(database: database, snapshotRoot: folder.appendingPathComponent("snapshots", isDirectory: true))
         self.searchEngine = SearchEngine(database: database)
+        // The deterministic provider stands in until the XPC inference service ships
+        // its EmbeddingGemma adapter — same protocol, honest degradation: with no
+        // vectors embedded, hybrid search is lexical-only anyway.
+        let embeddings = DeterministicEmbeddingProvider()
+        self.embeddings = embeddings
+        self.hybridSearch = HybridSearch(database: database, embeddings: embeddings)
+        let identityStore = FileIdentityStore(database: database)
+        let coordinator = IndexingCoordinator(database: database, identityStore: identityStore, throttleProbe: .system(), exclusions: .defaults)
+        coordinator.installExtractionPipeline()
+        coordinator.installEmbeddingPipeline(embeddings: embeddings)
+        self.coordinator = coordinator
 
         let persistedEnabled = (try? database.setting(forKey: "networkAccessEnabled")).flatMap { $0 == "1" } ?? true
         let gate = NetworkGate(
@@ -53,7 +68,15 @@ public final class DowseAppState: ObservableObject {
         )
         self.networkGate = gate
         self.networkEnabled = persistedEnabled
+        coordinator.start()
         refreshStatus()
+    }
+
+    /// Scan or re-scan granted roots. No-ops cleanly when nothing is granted yet.
+    public func scanRoots(_ roots: [FolderWatcher.WatchRoot]) {
+        Task.detached(priority: .utility) { [coordinator] in
+            _ = try? coordinator.scanRoots(roots)
+        }
     }
 
     public func refreshStatus() {
@@ -61,14 +84,43 @@ public final class DowseAppState: ObservableObject {
         statusText = "\(DesignSystem.countString(searchableCount, singular: "file")) · offline"
     }
 
-    /// Per-keystroke lexical search. Errors leave the previous results in place —
-    /// rows never jump.
+    /// Per-keystroke search: hybrid over chunks when the index has content, lexical
+    /// file-name search always (cold-start exact matches must appear even mid-indexing).
+    /// Errors leave the previous results in place — rows never jump.
     public func search() {
         guard !query.isEmpty, !query.hasPrefix("?"), !query.hasPrefix(">") else {
             results = []
+            hybridResults = []
             return
         }
         results = (try? searchEngine.search(query: query, limit: 24)) ?? results
+        let currentQuery = query
+        Task {
+            if let hybrid = try? await hybridSearch.search(query: currentQuery, limit: 12).results, !hybrid.isEmpty, currentQuery == query {
+                await MainActor.run {
+                    if query == currentQuery {
+                        hybridResults = hybrid
+                    }
+                }
+            } else if currentQuery == query {
+                await MainActor.run {
+                    if query == currentQuery {
+                        hybridResults = []
+                    }
+                }
+            }
+        }
+    }
+
+    /// What the `?` pane should show right now. The install prompt is a first-class
+    /// state, not an error — SPEC: everything works lexically without models.
+    public var askDegradedMessage: String? {
+        "Install the search model to ask questions"
+    }
+
+    /// `>` plans need a language model for parsing; neither tier ships in this build.
+    public var doDegradedMessage: String? {
+        "Install the search model to run chores"
     }
 
     public func loadNetworkLog() {

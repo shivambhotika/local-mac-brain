@@ -182,7 +182,10 @@ func noDirectFileMutationOutsideActionLedger() throws {
         for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
             // FixtureCapture.swift is a diagnostics harness: it writes capture PNGs and
             // measurement output into its own output directory and never touches user files.
-            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" {
+            // ModelDownloadManager.swift manages app-owned model weights inside
+            // Application Support — not user files, so undo semantics don't apply;
+            // the SHA-256 verification gate is its integrity story instead.
+            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" || fileURL.lastPathComponent == "ModelDownloadManager.swift" {
                 continue
             }
             let contents = try String(contentsOf: fileURL, encoding: .utf8)

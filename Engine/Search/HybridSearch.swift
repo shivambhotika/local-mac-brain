@@ -44,6 +44,12 @@ public struct HybridSearch: Sendable {
     /// vectors exist yet, lexical results still return — search must never be empty just
     /// because the inference service is cold.
     public func search(query: String, limit: Int = 20) async throws -> (results: [Result], timings: Timings) {
+        try await search(parsed: QueryFilterParser.parse(query), limit: limit)
+    }
+
+    /// Filter-aware variant: kind:/in:/date phrases constrain every leg's readout.
+    public func search(parsed: ParsedQuery, limit: Int = 20) async throws -> (results: [Result], timings: Timings) {
+        let query = parsed.freeText
         var timings = Timings()
         let lexicalStart = Date()
         let lexical = try lexicalSearch(query: query, limit: limit * 2)
@@ -57,7 +63,7 @@ public struct HybridSearch: Sendable {
         timings.vectorMs = Date().timeIntervalSince(vectorStart) * 1000
 
         let fuseStart = Date()
-        let results = try fuse(lexical: lexical, vector: vector, limit: limit)
+        let results = try fuse(lexical: lexical, vector: vector, limit: limit, filters: parsed)
         timings.fuseMs = Date().timeIntervalSince(fuseStart) * 1000
         return (results, timings)
     }
@@ -103,7 +109,7 @@ public struct HybridSearch: Sendable {
     /// either leg alone still surfaces. One detail: dedupe by file when a file's chunks
     /// dominate — the Command Bar shows files, not fragments, but Ask needs the chunk
     /// for citation, so the chunk survives as the result's anchor.
-    private func fuse(lexical: [(chunkID: String, rank: Int)], vector: [(chunkID: String, distance: Double)], limit: Int) throws -> [Result] {
+    private func fuse(lexical: [(chunkID: String, rank: Int)], vector: [(chunkID: String, distance: Double)], limit: Int, filters: ParsedQuery) throws -> [Result] {
         var scores: [String: Double] = [:]
         var lexicalRanks: [String: Int] = [:]
         var vectorRanks: [String: Int] = [:]
@@ -125,11 +131,37 @@ public struct HybridSearch: Sendable {
             for chunkID in topIDs {
                 guard let row = try Row.fetchOne(db, sql: """
                     SELECT c.id AS chunk_id, c.file_id, c.text_content, c.page_number, c.media_timestamp_ms,
-                           c.line_start, c.line_end, f.file_name, f.current_path
+                           c.line_start, c.line_end, f.file_name, f.current_path, f.file_extension, f.modified_at
                     FROM chunks c JOIN files f ON f.id = c.file_id
                     WHERE c.id = ? AND f.is_deleted = 0
                     """, arguments: [chunkID]) else {
                     continue
+                }
+                // Candidate sets are tiny (limit * 2 per leg), so predicates apply in
+                // memory — every filter rule stays in one auditable place.
+                if let kind = filters.kindFilter {
+                    let ext: String? = row["file_extension"]
+                    if ext?.lowercased() != kind {
+                        continue
+                    }
+                }
+                if let folder = filters.folderFilter {
+                    let path: String = row["current_path"]
+                    if !path.lowercased().contains(folder.lowercased()) {
+                        continue
+                    }
+                }
+                if let after = filters.modifiedAfter {
+                    let modified: Double = row["modified_at"]
+                    if modified < after {
+                        continue
+                    }
+                }
+                if let before = filters.modifiedBefore {
+                    let modified: Double = row["modified_at"]
+                    if modified >= before {
+                        continue
+                    }
                 }
                 let text: String = row["text_content"]
                 results.append(Result(

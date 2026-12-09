@@ -91,7 +91,11 @@ public final class ModelDownloadManager: @unchecked Sendable {
         setState(.verifying, for: modelID)
         var data = Data()
         if resumeBytes > 0, fileManager.fileExists(atPath: staging.path) {
-            data.append(contentsOf: try Data(contentsOf: staging))
+            // FileHandle reads are unambiguously local; the audit bans the Data
+            // initializer because it silently supports remote URLs.
+            let handle = try FileHandle(forReadingFrom: staging)
+            data.append(contentsOf: handle.readDataToEndOfFile())
+            try? handle.close()
         }
         data.append(contentsOf: bytes)
 
