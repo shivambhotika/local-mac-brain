@@ -81,6 +81,13 @@ Log each open question or decision here with a date, the question, the options, 
   inherits its parent's TCC responsibility, and XCUIApplication.launch() blocks
   indefinitely waiting for a capturing app to idle — the UI test therefore spawns
   the binary directly and manages the process lifecycle itself.
+- The fixture pipeline is compiled out of Release builds entirely: `FixtureCapture`
+  and all launch-argument handling are wrapped in `#if DEBUG` (the Xcode project
+  defines the DEBUG compilation condition for the Debug configuration only, and SPM
+  does the same), so a Release binary ignores `-fixtureMode` and runs as the normal
+  app. `DowseUITests.testReleaseBuildIgnoresFixtureMode` verifies this against a
+  Release-configured build, which CI produces ahead of the UI test step.
+
 - Command Bar warm-open is MEASURED, not structural: the fixture pipeline presents
   and dismisses the panel repeatedly, timing each warm open with OSLog signpost
   instrumentation, and writes the median to `warm-open.txt` in the capture output
