@@ -116,12 +116,12 @@ public struct UndoSheetView: View {
                 Button("Cancel", action: onCancel)
                     .keyboardShortcut(.cancelAction)
                 Button(action: onUndo) {
-                    Text("Undo \(undoableCount) files")
+                    Text("Undo \(DesignSystem.countString(undoableCount, singular: "file"))")
                 }
                 .buttonStyle(DesignSystem.PrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
                 .disabled(undoableCount == 0)
-                .accessibilityLabel(Text("Undo \(undoableCount) files"))
+                .accessibilityLabel(Text("Undo \(DesignSystem.countString(undoableCount, singular: "file"))"))
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 16)
@@ -139,7 +139,7 @@ public struct UndoSheetView: View {
             Section {
                 HStack(spacing: 10) {
                     statusDot(.green, label: "Ready")
-                    Text("\(readyRows.count) files go straight back")
+                    Text("\(DesignSystem.countString(readyRows.count, singular: "file")) go\(readyRows.count == 1 ? "es" : "") straight back")
                         .font(DesignSystem.bodyFont)
                 }
                 .accessibilityElement(children: .combine)

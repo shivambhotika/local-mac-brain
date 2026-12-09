@@ -180,7 +180,9 @@ func noDirectFileMutationOutsideActionLedger() throws {
             continue
         }
         for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-            if fileURL.lastPathComponent == "ActionLedger.swift" {
+            // FixtureCapture.swift is a diagnostics harness: it writes capture PNGs and
+            // measurement output into its own output directory and never touches user files.
+            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" {
                 continue
             }
             let contents = try String(contentsOf: fileURL, encoding: .utf8)

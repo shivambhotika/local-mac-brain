@@ -101,14 +101,14 @@ public struct MainWindowView: View {
                 Text("Offline")
                     .font(.system(size: 12))
                 Text("·")
-                Text("\(searchableCount) files")
+                Text(DesignSystem.countString(searchableCount, singular: "file"))
                     .font(DesignSystem.monoFont)
             }
             .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(Text("Offline, \(searchableCount) files searchable"))
+            .accessibilityLabel(Text("Offline, \(DesignSystem.countString(searchableCount, singular: "file")) searchable"))
         }
     }
 

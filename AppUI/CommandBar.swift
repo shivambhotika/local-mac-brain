@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import Engine
 import DesignSystem
+import OSLog
 
 /// Command Bar interaction mode: an empty query starting with `?` is Ask, `>` is Do.
 public enum CommandBarMode: Equatable {
@@ -57,6 +58,14 @@ public final class CommandBarController {
     public private(set) var panel: CommandBarPanel?
     private var isVisible = false
 
+    /// Signpost log: measure "CommandBarOpen" intervals in Instruments. The interval
+    /// starts when a warm present begins and ends when the panel is fully visible.
+    public nonisolated static let signpostLog = OSLog(subsystem: "com.dowsemac.Dowse", category: .pointsOfInterest)
+
+    /// Invoked when a present finishes animating — used by the fixture harness to
+    /// measure warm-open wall time.
+    public var onPresented: (() -> Void)?
+
     public init() {}
 
     public func toggle<Content: View>(content: () -> Content) {
@@ -68,12 +77,21 @@ public final class CommandBarController {
     }
 
     public func present<Content: View>(content: () -> Content) {
+        let signpostID = OSSignpostID(log: Self.signpostLog)
+        os_signpost(.begin, log: Self.signpostLog, name: "CommandBarOpen", signpostID: signpostID)
+        let finish: @Sendable () -> Void = { [weak self] in
+            os_signpost(.end, log: Self.signpostLog, name: "CommandBarOpen", signpostID: signpostID)
+            Task { @MainActor in
+                self?.onPresented?()
+            }
+        }
         if panel == nil {
             let hosting = NSHostingView(rootView: content())
             let panel = CommandBarPanel(contentView: hosting)
             self.panel = panel
         }
         guard let panel else {
+            finish()
             return
         }
         panel.positionOnActiveScreen()
@@ -82,13 +100,16 @@ public final class CommandBarController {
         if reduceMotion {
             panel.alphaValue = 1
             panel.makeKeyAndOrderFront(nil)
+            finish()
         } else {
             panel.alphaValue = 0
             panel.makeKeyAndOrderFront(nil)
-            NSAnimationContext.runAnimationGroup { context in
+            NSAnimationContext.runAnimationGroup({ context in
                 context.duration = DesignSystem.appearDuration
                 panel.animator().alphaValue = 1
-            }
+            }, completionHandler: {
+                finish()
+            })
         }
         isVisible = true
     }
@@ -280,7 +301,7 @@ public struct CommandBarView: View {
 
     private var resultsList: some View {
         ScrollView {
-            LazyVStack(spacing: 0, pinnedViews: .sectionHeaders) {
+            LazyVStack(spacing: 0) {
                 ForEach(indexedGroups, id: \.label) { group in
                     Section {
                         ForEach(group.rows) { indexed in
@@ -311,6 +332,7 @@ public struct CommandBarView: View {
         return output
     }
 
+    /// Plain 11 pt tertiary labels with no background (DESIGN 4) — not bands.
     private func sectionLabel(_ label: String) -> some View {
         HStack {
             Text(label)
@@ -319,8 +341,8 @@ public struct CommandBarView: View {
             Spacer()
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 4)
-        .background(panelBackground)
+        .padding(.top, 8)
+        .padding(.bottom, 2)
     }
 
     private func rowView(_ row: CommandBarRow, selected: Bool) -> some View {

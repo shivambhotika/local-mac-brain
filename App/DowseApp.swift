@@ -4,13 +4,35 @@ import Engine
 import AppUI
 import DesignSystem
 
+/// Holds the eagerly created app state. Created in the App struct's init, which runs
+/// before any scene body or the application delegate, so no view ever renders without it.
+@MainActor
+enum AppServices {
+    static var state: DowseAppState?
+    static var fixtureConfiguration: FixtureCapture.Configuration?
+}
+
 @main
 struct DowseApp: App {
     @NSApplicationDelegateAdaptor(DowseAppDelegate.self) private var delegate
 
+    init() {
+        if let configuration = FixtureCapture.configuration(from: CommandLine.arguments) {
+            AppServices.fixtureConfiguration = configuration
+            let fixtureRoot = FileManager.default.temporaryDirectory
+                .appendingPathComponent("dowse-fixture-state-\(UUID().uuidString)", isDirectory: true)
+            try? FileManager.default.createDirectory(at: fixtureRoot, withIntermediateDirectories: true)
+            AppServices.state = try? DowseAppState(storageRoot: fixtureRoot)
+            // The first-run flow is captured through its own screen; never as a stray sheet.
+            try? AppServices.state?.database.setSetting("1", forKey: "hasCompletedFirstRun")
+        } else {
+            AppServices.state = try? DowseAppState()
+        }
+    }
+
     var body: some Scene {
         WindowGroup("Dowse") {
-            if let state = delegate.state {
+            if let state = AppServices.state {
                 DowseMainWindow(state: state)
             } else {
                 ProgressView()
@@ -19,7 +41,7 @@ struct DowseApp: App {
         .windowResizability(.contentMinSize)
 
         Settings {
-            if let state = delegate.state {
+            if let state = AppServices.state {
                 SettingsNetworkView(
                     networkEnabled: Binding(
                         get: { state.networkEnabled },
@@ -56,19 +78,28 @@ struct DowseApp: App {
 }
 
 @MainActor
-final class DowseAppDelegate: NSObject, NSApplicationDelegate {
-    var state: DowseAppState?
+final class DowseAppDelegate: NSObject, NSApplicationDelegate, ObservableObject {
+    var state: DowseAppState? {
+        AppServices.state
+    }
     private var statusItem: NSStatusItem?
     private var hotkeyManager: HotkeyManager?
     private let commandBarController = CommandBarController()
     private var commandBarHost: CommandBarHost?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        do {
-            state = try DowseAppState()
-        } catch {
-            state = nil
+        // Fixture capture mode: one real window per launch, compositor-level capture,
+        // temp-folder data only. Used by DowseUITests on CI and locally.
+        if let configuration = AppServices.fixtureConfiguration, let state {
+            // Activation makes this agent app's windows proper onscreen windows,
+            // which ScreenCaptureKit capture relies on.
+            NSApp.activate(ignoringOtherApps: true)
+            Task {
+                await FixtureCapture.run(configuration: configuration, state: state)
+            }
+            return
         }
+
         setupMenuBarItem()
         registerDefaultHotkey()
     }

@@ -6,7 +6,28 @@ options:
 packages:
   Dowse:
     path: .
+schemes:
+  Dowse:
+    build:
+      targets:
+        Dowse: all
+    test:
+      targets:
+        - DowseUITests
 targets:
+  DowseUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Dowse
+    settings:
+      base:
+        SWIFT_VERSION: "6.1"
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
   Dowse:
     type: application
     platform: macOS

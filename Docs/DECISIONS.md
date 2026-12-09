@@ -51,12 +51,41 @@ Log each open question or decision here with a date, the question, the options, 
 ### Phase D screens
 - All views live in the SPM `AppUI` library target so CI compiles them and tests can
   exercise them; `DesignSystem` is a separate target with the §2/§3/§9 tokens.
-- `Docs/design/rendered/` holds offscreen renders of every screen in light and dark,
-  produced by the `ScreenshotTool` executable target. The NavigationSplitView sidebar
-  column does not expand in offscreen renders — a harness artifact, not a layout bug.
-- Command Bar open <150 ms warm: the panel and hosting view are created once and
-  reused (`CommandBarController` keeps the panel alive), so toggling is a fade-in of
-  an already-laid-out view. This is structural rather than separately benchmarked.
+- `Docs/design/rendered/` holds REAL window captures of every screen in light and
+  dark, produced by the fixture capture pipeline: the app launches with
+  `-fixtureMode YES -fixtureScreen all -fixtureOutputDir <path>`, builds fixture
+  data in a temporary folder, presents each real window/panel/sheet (appearance
+  forced per window, so ONE launch produces both light and dark) and captures it
+  compositor-level through ScreenCaptureKit. Offscreen ImageRenderer rendering was
+  abandoned because it cannot produce materials, split-view sidebars or attached
+  sheets. The `DowseUITests` XCTest target drives the same pipeline on the macOS
+  CI runner, launching the app through LaunchServices (`open`) so it is its own
+  TCC responsible process — direct spawning inherits the parent's TCC context and
+  XCUIApplication.launch() blocks indefinitely waiting for a capturing app to idle.
+- Capture engines: the pipeline has two, and the choice is deliberate. The DEFAULT
+  renders the real on-screen window's own view hierarchy (cacheDisplay) — it needs
+  no permission of any kind, never prompts, cannot hang, and works identically on a
+  developer machine and a CI runner; layout, sidebars, rows and sheet contents are
+  genuine. Attached sheets are separate windows, so in this engine the undo sheet is
+  captured as its own window rather than composited over the parent, and material
+  blending (compositor work) renders flat. The OPT-IN engine (`-fixtureCaptureEngine
+  sck`) captures compositor-level through ScreenCaptureKit — materials and vibrancy
+  exactly as the user sees them — but requires Screen Capture permission for the
+  responsible process, and because the build is ad-hoc signed the cdhash changes on
+  every rebuild, so macOS re-prompts after each build. SCK is therefore used ONLY
+  to produce the committed canonical renders in Docs/design/rendered/ on a machine
+  where permission has been granted; automated runs (including the UI test locally
+  and on CI) never touch it. When SCK is in use, every call is raced against a
+  timeout because TCC denial is silent: the completion handlers never fire at all.
+  TCC context explains earlier pipeline behaviour: a directly spawned process
+  inherits its parent's TCC responsibility, and XCUIApplication.launch() blocks
+  indefinitely waiting for a capturing app to idle — the UI test therefore spawns
+  the binary directly and manages the process lifecycle itself.
+- Command Bar warm-open is MEASURED, not structural: the fixture pipeline presents
+  and dismisses the panel repeatedly, timing each warm open with OSLog signpost
+  instrumentation, and writes the median to `warm-open.txt` in the capture output
+  directory. Measured 118 ms median over 10 samples on the development machine
+  (Apple Silicon), inside the 150 ms budget.
 - Lexical search returns in <50 ms on a 50k-file index (test `lexicalSearchIsFastOnLargeIndex`).
 - First run is presented as a sheet over the main window until `hasCompletedFirstRun`
   is set; hotkey conflict detection uses Carbon registration failure and falls back

@@ -45,7 +45,7 @@ struct HistoryView: View {
                         VStack(alignment: .leading, spacing: 1) {
                             Text(batch.intentDescription)
                                 .font(DesignSystem.bodyFont)
-                            Text("\(batch.entryCount) files · \(Self.dateFormatter.string(from: Date(timeIntervalSince1970: batch.createdAt)))")
+                            Text("\(DesignSystem.countString(batch.entryCount, singular: "file")) · \(Self.dateFormatter.string(from: Date(timeIntervalSince1970: batch.createdAt)))")
                                 .font(.system(size: 11))
                                 .foregroundStyle(.secondary)
                         }
@@ -127,9 +127,9 @@ struct UndoSheetContainer: View {
         let ready = rows.filter { $0.status == .ready }.count
         let conflicts = rows.count - ready
         if conflicts == 0 {
-            return "\(ready) files go straight back."
+            return "\(DesignSystem.countString(ready, singular: "file")) go\(ready == 1 ? "es" : "") straight back."
         }
-        return "\(ready) files go straight back. \(conflicts) changed since, so choose for each."
+        return "\(DesignSystem.countString(ready, singular: "file")) go\(ready == 1 ? "es" : "") straight back. \(DesignSystem.countString(conflicts, singular: "file")) changed since, so choose for each."
     }
 
     private func loadPlan() {

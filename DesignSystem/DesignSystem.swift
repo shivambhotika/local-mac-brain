@@ -81,6 +81,13 @@ public enum DesignSystem {
         }
     }
 
+    /// Plural-correct count strings: "1 file", "2 files". Use everywhere counts appear
+    /// in copy so the UI never reads "1 files".
+    public static func countString(_ count: Int, singular: String, plural: String? = nil) -> String {
+        let noun = count == 1 ? singular : (plural ?? singular + "s")
+        return "\(count) \(noun)"
+    }
+
     /// Keycap for shortcuts: monospaced, bordered.
     public struct Keycap: View {
         let text: String

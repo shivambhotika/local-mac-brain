@@ -1,6 +1,7 @@
 import SwiftUI
 import Engine
 import AppUI
+import DesignSystem
 
 /// Shared app state: owns the engine objects and bridges them to the UI.
 /// Everything is local: the database lives in Application Support, the network
@@ -26,9 +27,16 @@ public final class DowseAppState: ObservableObject {
     let searchEngine: SearchEngine
     var networkGate: NetworkGate?
 
-    public init() throws {
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        let folder = support.appendingPathComponent("Dowse", isDirectory: true)
+    /// - Parameter storageRoot: where the database and snapshots live. Pass a temporary
+    ///   folder in fixture capture mode so real user data is never touched.
+    public init(storageRoot: URL? = nil) throws {
+        let folder: URL
+        if let storageRoot {
+            folder = storageRoot
+        } else {
+            let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            folder = support.appendingPathComponent("Dowse", isDirectory: true)
+        }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let database = try BrainDatabase(path: folder.appendingPathComponent("dowse.sqlite").path)
         self.database = database
@@ -50,7 +58,7 @@ public final class DowseAppState: ObservableObject {
 
     public func refreshStatus() {
         searchableCount = (try? searchEngine.searchableFileCount()) ?? 0
-        statusText = "\(searchableCount) files · offline"
+        statusText = "\(DesignSystem.countString(searchableCount, singular: "file")) · offline"
     }
 
     /// Per-keystroke lexical search. Errors leave the previous results in place —
