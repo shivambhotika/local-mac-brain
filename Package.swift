@@ -47,12 +47,15 @@ let package = Package(
         .target(
             name: "Docs",
             path: "Docs",
-            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md"],
+            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "design"],
             sources: ["DocsModule.swift"]
         ),
         .testTarget(
             name: "EngineTests",
-            dependencies: ["Engine"],
+            dependencies: [
+                "Engine",
+                .product(name: "GRDB", package: "grdb-vector")
+            ],
             path: "Tests/EngineTests"
         )
     ]

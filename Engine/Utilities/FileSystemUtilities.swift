@@ -110,6 +110,23 @@ public enum FileSystemUtilities {
         return Int64(status.st_ino)
     }
 
+    /// Mount point path of the volume containing the URL, from statfs (e.g. "/" or "/Volumes/Backup").
+    public static func volumeMountPoint(for url: URL) -> String? {
+        var info = statfs()
+        guard statfs(url.path, &info) == 0 else {
+            return nil
+        }
+        var bytes: [CChar] = []
+        for child in Mirror(reflecting: info.f_mntonname).children {
+            guard let value = child.value as? CChar, value != 0 else {
+                continue
+            }
+            bytes.append(value)
+        }
+        let result = String(decoding: bytes.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        return result.isEmpty ? nil : result
+    }
+
     public static func availableCapacity(for url: URL) -> Int64? {
         guard let value = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]) else {
             return nil
