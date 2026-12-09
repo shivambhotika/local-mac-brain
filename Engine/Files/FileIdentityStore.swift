@@ -242,8 +242,15 @@ public final class FileIdentityStore: @unchecked Sendable {
         }
 
         try database.write { db in
-            for pending in pendingWrites {
-                try save(pending.record, in: db)
+            // Multi-row inserts in chunks: far less per-statement overhead than one
+            // INSERT per file, which matters at 10k+ files (review bug 4) now that
+            // every insert also feeds the files_fts sync triggers.
+            let chunkSize = 400
+            var index = 0
+            while index < pendingWrites.count {
+                let chunk = pendingWrites[index..<min(index + chunkSize, pendingWrites.count)]
+                try insertChunk(chunk.map(\.record), in: db)
+                index += chunkSize
             }
         }
         return resultRecords
@@ -450,6 +457,45 @@ public final class FileIdentityStore: @unchecked Sendable {
         }
     }
 
+    private func insertChunk(_ records: [FileRecord], in db: Database) throws {
+        guard !records.isEmpty else {
+            return
+        }
+        let rowSQL = "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        let sql = """
+            INSERT INTO files (
+                id, file_inode, volume_uuid, current_path, file_name, file_extension,
+                byte_size, created_at, modified_at, sha256, source_url, source_app,
+                is_deleted, bookmark_data, needs_reindex
+            ) VALUES \(Array(repeating: rowSQL, count: records.count).joined(separator: ", "))
+            ON CONFLICT(id) DO UPDATE SET
+                file_inode = excluded.file_inode,
+                volume_uuid = excluded.volume_uuid,
+                current_path = excluded.current_path,
+                file_name = excluded.file_name,
+                file_extension = excluded.file_extension,
+                byte_size = excluded.byte_size,
+                created_at = excluded.created_at,
+                modified_at = excluded.modified_at,
+                sha256 = excluded.sha256,
+                source_url = excluded.source_url,
+                source_app = excluded.source_app,
+                is_deleted = excluded.is_deleted,
+                bookmark_data = COALESCE(files.bookmark_data, excluded.bookmark_data),
+                needs_reindex = excluded.needs_reindex
+            """
+        var arguments = StatementArguments()
+        for record in records {
+            arguments += [
+                record.id, record.fileInode, record.volumeUUID, record.currentPath,
+                record.fileName, record.fileExtension, record.byteSize, record.createdAt,
+                record.modifiedAt, record.sha256, record.sourceURL, record.sourceApp,
+                record.isDeleted, record.bookmarkData, record.needsReindex
+            ]
+        }
+        try db.execute(sql: sql, arguments: arguments)
+    }
+
     private func save(_ record: FileRecord, in db: Database) throws {
         try db.execute(literal: """
             INSERT INTO files (
@@ -475,7 +521,7 @@ public final class FileIdentityStore: @unchecked Sendable {
                 source_url = excluded.source_url,
                 source_app = excluded.source_app,
                 is_deleted = excluded.is_deleted,
-                bookmark_data = excluded.bookmark_data,
+                bookmark_data = COALESCE(files.bookmark_data, excluded.bookmark_data),
                 needs_reindex = excluded.needs_reindex
             """)
     }

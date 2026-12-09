@@ -59,6 +59,41 @@ public final class BrainDatabase: @unchecked Sendable {
         migrator.registerMigration("schema-v2") { db in
             try db.execute(sql: Self.schemaV2SQL)
         }
+        migrator.registerMigration("schema-v3") { db in
+            // FTS5 over file names and paths so Command Bar lexical search is indexed
+            // rather than a per-row lower() scan (perf gate: <50 ms on 50k files).
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                    file_name,
+                    current_path,
+                    content='files',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+                    INSERT INTO files_fts(rowid, file_name, current_path)
+                    VALUES (new.rowid, new.file_name, new.current_path);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+                    INSERT INTO files_fts(files_fts, rowid, file_name, current_path)
+                    VALUES ('delete', old.rowid, old.file_name, old.current_path);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+                    INSERT INTO files_fts(files_fts, rowid, file_name, current_path)
+                    VALUES ('delete', old.rowid, old.file_name, old.current_path);
+                    INSERT INTO files_fts(rowid, file_name, current_path)
+                    VALUES (new.rowid, new.file_name, new.current_path);
+                END;
+                """)
+            // Rebuild covers rows created before the triggers existed.
+            try db.execute(sql: "INSERT INTO files_fts(files_fts) VALUES ('rebuild');")
+        }
         try migrator.migrate(queue)
     }
 

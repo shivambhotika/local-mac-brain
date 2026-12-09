@@ -33,19 +33,21 @@ public struct SearchEngine: Sendable {
             return []
         }
         let terms = trimmed.lowercased().split(separator: " ").map(String.init)
-        let pattern = "%" + terms.joined(separator: "%") + "%"
+        // FTS5 prefix query: each term must appear as a token prefix in the name or path.
+        // Quoting each term keeps user input from becoming query syntax.
+        let matchQuery = terms
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))*\"" }
+            .joined(separator: " ")
         return try database.queue.read { db in
             let rows = try Row.fetchAll(db, sql: """
-                SELECT id, file_name, current_path, file_extension, byte_size
-                FROM files
-                WHERE is_deleted = 0
-                AND (
-                    lower(file_name) LIKE ? ESCAPE '\\'
-                    OR lower(current_path) LIKE ? ESCAPE '\\'
-                )
-                ORDER BY lower(file_name) LIKE ? ESCAPE '\\' DESC, length(file_name), file_name
+                SELECT files.id, files.file_name, files.current_path, files.file_extension, files.byte_size
+                FROM files_fts
+                JOIN files ON files.rowid = files_fts.rowid
+                WHERE files_fts MATCH ?
+                AND files.is_deleted = 0
+                ORDER BY length(files.file_name), files.file_name
                 LIMIT ?
-                """, arguments: [pattern, pattern, "\(terms.joined())%", limit])
+                """, arguments: [matchQuery, limit])
             return rows.map { row in
                 let name: String = row["file_name"]
                 return FileSearchResult(
