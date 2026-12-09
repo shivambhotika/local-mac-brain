@@ -5,6 +5,12 @@ import Engine
 import AppUI
 import DesignSystem
 
+// Fixture capture exists only for the capture pipeline (DowseUITests, canonical
+// renders). It must never ship: Release builds compile it out entirely, and the
+// launch-argument handling in DowseApp is wrapped the same way, so a Release binary
+// ignores -fixtureMode and behaves as the normal app. DowseUITests verifies this.
+#if DEBUG
+
 /// Fixture capture mode (launch arguments):
 ///   -fixtureMode YES -fixtureScreen <name> -fixtureAppearance <dark|light> -fixtureOutputDir <path>
 ///
@@ -544,3 +550,5 @@ final class FixtureData {
         ]
     }
 }
+
+#endif

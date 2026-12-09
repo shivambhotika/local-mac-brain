@@ -71,7 +71,9 @@ final class DowseUITests: XCTestCase {
             let path = (output as NSString).appendingPathComponent(file)
             let attributes = try? FileManager.default.attributesOfItem(atPath: path)
             let size = (attributes?[.size] as? Int) ?? 0
-            XCTAssertGreaterThan(size, 20_000, "\(file) looks empty or corrupt")
+            // Blank or corrupt renders compress to a couple of kilobytes; real content
+            // is well above that even for the small action panel window.
+            XCTAssertGreaterThan(size, 5_000, "\(file) looks empty or corrupt")
         }
 
         let warmOpen = (output as NSString).appendingPathComponent("warm-open.txt")
@@ -102,6 +104,64 @@ final class DowseUITests: XCTestCase {
             directory = parent
         }
         throw XCTSkip("Dowse.app not found near \(Bundle.main.bundleURL.path) — build the app scheme first")
+    }
+
+    /// Release builds compile the fixture pipeline out entirely (`#if DEBUG`), so a
+    /// Release binary must ignore `-fixtureMode`: no capture files appear and the app
+    /// runs on as the normal menu bar agent instead of exiting after a capture run.
+    /// CI builds the Release configuration before this suite runs; locally the test
+    /// skips if no Release binary has been built.
+    func testReleaseBuildIgnoresFixtureMode() throws {
+        let releaseBinary = try Self.locateReleaseAppBinary()
+        let output = (NSTemporaryDirectory() as NSString)
+            .appendingPathComponent("dowse-release-fixture-test-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(atPath: output, withIntermediateDirectories: true)
+
+        let process = Process()
+        process.executableURL = releaseBinary
+        process.arguments = [
+            "-fixtureMode", "YES",
+            "-fixtureScreen", "all",
+            "-fixtureOutputDir", output
+        ]
+        try process.run()
+
+        // A fixture-mode binary would exit itself within seconds after writing captures;
+        // 8 seconds is ample for the first capture steps of a run that will never happen.
+        RunLoop.current.run(until: Date().addingTimeInterval(8))
+        let stillRunning = process.isRunning
+        if stillRunning {
+            process.terminate()
+        }
+
+        let produced = (try? FileManager.default.contentsOfDirectory(atPath: output)) ?? []
+        XCTAssertTrue(produced.isEmpty, "Release build produced fixture artifacts: \(produced)")
+        XCTAssertTrue(stillRunning, "Release build exited early — fixture mode may still be active in Release")
+    }
+
+    /// The Release products directory is a sibling of the Debug one the test bundle
+    /// lives in (`<products>/Debug` → `<products>/Release`).
+    private static func locateReleaseAppBinary() throws -> URL {
+        var directory = Bundle.main.bundleURL
+        for _ in 0..<8 {
+            if FileManager.default.fileExists(atPath: directory.appendingPathComponent("Dowse.app").path) {
+                let binary = directory
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("Release")
+                    .appendingPathComponent("Dowse.app")
+                    .appendingPathComponent("Contents/MacOS/Dowse")
+                if FileManager.default.fileExists(atPath: binary.path) {
+                    return binary
+                }
+                break
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path {
+                break
+            }
+            directory = parent
+        }
+        throw XCTSkip("Release build of Dowse.app not found — CI builds -configuration Release before this test")
     }
 
     private func missingFiles(in directory: String) -> [String] {

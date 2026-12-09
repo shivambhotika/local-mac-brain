@@ -9,7 +9,9 @@ import DesignSystem
 @MainActor
 enum AppServices {
     static var state: DowseAppState?
+    #if DEBUG
     static var fixtureConfiguration: FixtureCapture.Configuration?
+    #endif
 }
 
 @main
@@ -17,6 +19,7 @@ struct DowseApp: App {
     @NSApplicationDelegateAdaptor(DowseAppDelegate.self) private var delegate
 
     init() {
+        #if DEBUG
         if let configuration = FixtureCapture.configuration(from: CommandLine.arguments) {
             AppServices.fixtureConfiguration = configuration
             let fixtureRoot = FileManager.default.temporaryDirectory
@@ -25,9 +28,10 @@ struct DowseApp: App {
             AppServices.state = try? DowseAppState(storageRoot: fixtureRoot)
             // The first-run flow is captured through its own screen; never as a stray sheet.
             try? AppServices.state?.database.setSetting("1", forKey: "hasCompletedFirstRun")
-        } else {
-            AppServices.state = try? DowseAppState()
+            return
         }
+        #endif
+        AppServices.state = try? DowseAppState()
     }
 
     var body: some Scene {
@@ -88,8 +92,9 @@ final class DowseAppDelegate: NSObject, NSApplicationDelegate, ObservableObject 
     private var commandBarHost: CommandBarHost?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        // Fixture capture mode: one real window per launch, compositor-level capture,
-        // temp-folder data only. Used by DowseUITests on CI and locally.
+        #if DEBUG
+        // Fixture capture mode: real windows, temp-folder data only, compiled out of
+        // Release builds entirely. Used by DowseUITests on CI and locally.
         if let configuration = AppServices.fixtureConfiguration, let state {
             // Activation makes this agent app's windows proper onscreen windows,
             // which ScreenCaptureKit capture relies on.
@@ -99,6 +104,7 @@ final class DowseAppDelegate: NSObject, NSApplicationDelegate, ObservableObject 
             }
             return
         }
+        #endif
 
         setupMenuBarItem()
         registerDefaultHotkey()
