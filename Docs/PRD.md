@@ -1,4 +1,4 @@
-# Local Mac Brain — PRD v2
+# Dowse — PRD v2
 
 Dec 9, 2026 · Shivam Bhotika
 
@@ -6,13 +6,13 @@ This PRD sets product scope and acceptance criteria; the engineering spec (`Docs
 
 ## Summary
 
-Local Mac Brain is a free, open-source, native Mac app that finds anything on your Mac, keeps it tidy and does file chores safely, all on-device, with no server and no running cost. It works as a quiet background service with two windows on top: a Command Bar (⌥Space) and a Main Window.
+Dowse is a free, open-source, native Mac app that finds anything on your Mac, keeps it tidy and does file chores safely, all on-device, with no server and no running cost. It works as a quiet background service with two windows on top: a Command Bar (⌥Space) and a Main Window.
 
 **Problem.** Mac users juggle 6–8 tools to manage files, and the AI ones either send data to the cloud or charge a subscription. Fenn bundles much of this but is closed source and costs $249 one-time or $9/month.
 
 **What it replaces**
 
-| Job | Tools used today | Local Mac Brain |
+| Job | Tools used today | Dowse |
 | --- | --- | --- |
 | Find a file | Spotlight, Fenn, Fylo, Huduko | Hybrid search: exact words + meaning, inside documents, images, audio, video |
 | Screenshots | Screenshot managers, TextSniper | Every screenshot read, labelled and searchable |

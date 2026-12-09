@@ -1,0 +1,71 @@
+name: Dowse
+options:
+  bundleIdPrefix: com.dowsemac
+  deploymentTarget:
+    macOS: "15.0"
+packages:
+  Dowse:
+    path: .
+schemes:
+  Dowse:
+    build:
+      targets:
+        Dowse: all
+    test:
+      targets:
+        - DowseUITests
+targets:
+  DowseUITests:
+    type: bundle.ui-testing
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: UITests
+    dependencies:
+      - target: Dowse
+    settings:
+      base:
+        SWIFT_VERSION: "6.1"
+        CODE_SIGN_IDENTITY: "-"
+        GENERATE_INFOPLIST_FILE: YES
+  Dowse:
+    type: application
+    platform: macOS
+    deploymentTarget: "15.0"
+    sources:
+      - path: App
+      - path: Xcode/Assets.xcassets
+    dependencies:
+      - package: Dowse
+        product: Engine
+      - package: Dowse
+        product: AppUI
+      - package: Dowse
+        product: DesignSystem
+      - package: Dowse
+        product: Models
+      - package: Dowse
+        product: Actions
+    info:
+      path: Xcode/Info.plist
+      properties:
+        CFBundleName: Dowse
+        CFBundleDisplayName: Dowse
+        CFBundleIdentifier: com.dowsemac.Dowse
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "2"
+        LSMinimumSystemVersion: "15.0"
+        LSUIElement: true
+        NSPrincipalClass: NSApplication
+        NSHumanReadableCopyright: "MIT licensed. Dowse finds anything on your Mac and tidies it up."
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dowsemac.Dowse
+        PRODUCT_NAME: Dowse
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Xcode/Info.plist
+        SWIFT_VERSION: "6.1"
+        SWIFT_STRICT_CONCURRENCY: complete
+        CODE_SIGN_IDENTITY: "-"
+        MACOSX_DEPLOYMENT_TARGET: "15.0"

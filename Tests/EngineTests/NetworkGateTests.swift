@@ -180,7 +180,9 @@ func noDirectFileMutationOutsideActionLedger() throws {
             continue
         }
         for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
-            if fileURL.lastPathComponent == "ActionLedger.swift" {
+            // FixtureCapture.swift is a diagnostics harness: it writes capture PNGs and
+            // measurement output into its own output directory and never touches user files.
+            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" {
                 continue
             }
             let contents = try String(contentsOf: fileURL, encoding: .utf8)
@@ -191,4 +193,81 @@ func noDirectFileMutationOutsideActionLedger() throws {
     }
 
     #expect(violations.isEmpty)
+}
+
+
+@Test("file scheme reads are never gated, even with the network off")
+func fileSchemeReadsBypassGate() async throws {
+    let transport = SpyTransport()
+    let gate = NetworkGate(transport: transport)
+    await gate.setNetworkAccessEnabled(false)
+    let request = URLRequest(url: URL(fileURLWithPath: "/tmp/some-file.txt"))
+
+    // file:// is never network access: it must pass even with the kill switch on.
+    _ = try await gate.data(for: request, purpose: .webCapture, context: .approvedPairedDeviceSession)
+    #expect(await transport.count() == 1)
+}
+
+@Test("Network off switch persists through the state callback")
+func networkSwitchPersists() async throws {
+    let workspace = FileManager.default.temporaryDirectory
+        .appendingPathComponent("local-mac-brain-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: workspace) }
+
+    let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+    let key = "networkAccessEnabled"
+    let persisted = LockBox()
+    let gate = NetworkGate(
+        transport: SpyTransport(),
+        networkAccessEnabled: true,
+        persistState: { enabled in
+            persisted.set(enabled)
+            try? database.setSetting(enabled ? "1" : "0", forKey: key)
+        }
+    )
+
+    await gate.setNetworkAccessEnabled(false)
+    #expect(persisted.get() == false)
+    #expect(try database.setting(forKey: key) == "0")
+
+    // A "restarted" gate initialized from the persisted value stays off.
+    let restored = try database.setting(forKey: key) == "1"
+    let restartedGate = NetworkGate(transport: SpyTransport(), networkAccessEnabled: restored)
+    #expect(await restartedGate.isNetworkAccessEnabled() == false)
+}
+
+final class LockBox: @unchecked Sendable {
+    private var value = true
+    func set(_ newValue: Bool) { value = newValue }
+    func get() -> Bool { value }
+}
+
+@Test("Network events reach the audit sink")
+func networkEventsReachAuditSink() async throws {
+    let sink = InMemoryNetworkEventSink()
+    let gate = NetworkGate(transport: SpyTransport(), eventSink: sink)
+    let request = URLRequest(url: try #require(URL(string: "https://example.com")))
+
+    _ = try await gate.data(for: request, purpose: .updateCheck, context: .userInitiated)
+    do {
+        _ = try await gate.data(for: request, purpose: .webCapture, context: .approvedPairedDeviceSession)
+    } catch {}
+    await gate.setNetworkAccessEnabled(false)
+    do {
+        _ = try await gate.data(for: request, purpose: .updateCheck, context: .userInitiated)
+    } catch {}
+
+    let outcomes = sink.events().map(\.outcome)
+    #expect(outcomes == [.allowed, .deniedPurpose, .deniedKillSwitch])
+}
+
+final class InMemoryNetworkEventSink: NetworkEventSink, @unchecked Sendable {
+    private var storage: [NetworkEvent] = []
+    func record(_ event: NetworkEvent) {
+        storage.append(event)
+    }
+    func events() -> [NetworkEvent] {
+        storage
+    }
 }

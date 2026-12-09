@@ -12,3 +12,91 @@ Log each open question or decision here with a date, the question, the options, 
 | 2026-12-09 | How can a half-finished batch always be undone if the throwing API never returns its batch ID? | Every failure after batch creation is wrapped in `LedgerError.batchOperationFailed(batchID:operation:underlying:)`, which carries the batch ID as a string. Validation errors before batch creation are unchanged because no batch exists yet. |
 | 2026-12-09 | Can the static network audit distinguish local vs remote URLs for `String(contentsOf:)` / `Data(contentsOf:)`? | No, not reliably. Both initializers silently accept remote URLs, so the audit bans them outright in production sources outside `NetworkGate.swift` (tests are exempt). The audit also covers URLSession/NSURLConnection, Network.framework (import Network, NWConnection, NWListener, NWBrowser, NWEndpoint, NWPath, NWHostEndpoint), CFNetwork/CFStream/CFHTTPMessage/CFSocket, and BSD socket calls (socket/connect/sendto/recvfrom). |
 | 2026-12-09 | Trash-crash recovery scans the Trash by inode. Can tests scan the real `~/.Trash`? | No: `~/.Trash` is protected by macOS privacy controls (TCC) and the scan is not testable in a plain test runner. `ActionLedger` therefore accepts a `trashScanRootOverride` (production default remains `~/.Trash`); crash-recovery tests use a simulated Trash inside the temporary workspace, which also keeps tests from touching anything outside temporary directories. The production app will need the appropriate file-access permission for real crash recovery, and multi-volume `.Trashes` lookup is deferred to a later milestone. |
+
+## Milestone 2 decisions (Dec 2026)
+
+### Rename
+- Product renamed to Dowse throughout user-facing surfaces; package name, bundle ID
+  `com.dowsemac.Dowse`, docs and README updated. Repo folder stays `local-mac-brain`
+  per PRODUCT_DECISIONS §1.
+
+### Phase A bug-fix notes (addenda)
+- Completion flushing: mid-batch failures now flush buffered completion entries before
+  rethrowing. Discovered because the same-file-twice trash test lost its first
+  completion when `captureFileIdentity` threw outside the per-file do/catch.
+- Registration performance: security-scoped bookmark creation was the dominant cost
+  in bulk registration (~0.5 ms per file) and `upsertVolume` ran per file instead of
+  per volume. Bookmarks are now created lazily (they remain a matching layer when
+  present), volumes are upserted once per batch, matching is bulk in-memory with two
+  indexed queries, and stat(2) replaces per-file resourceValues. 10k files register
+  in well under 2 s. Creation-date comparisons use 1 ms tolerance because stat
+  birthtimes and resourceValues round differently through SQLite REALs.
+- DMG tests (APFS volumes via hdiutil) verify same-volume `.dowse-snapshots` and
+  external-volume trash/undo; they silently skip if hdiutil is unavailable.
+
+### Phase C packaging
+- XcodeGen (2.46.0, already installed) generates `Dowse.xcodeproj` from `project.yml`.
+  The app target compiles the same `App/` sources as the SPM executable and links the
+  SPM package products, so `swift build`/`swift test` remain the CI source of truth
+  and xcodebuild produces the shippable bundle. `xcodebuild` BUILD SUCCEEDED.
+- Ad-hoc signing (`CODE_SIGN_IDENTITY: "-"")`) until the Developer ID account exists,
+  per PRODUCT_DECISIONS §4. LSUIElement = true: Dowse is a menu bar agent.
+- The icon is rasterised from `Docs/design/icon.svg` with qlmanage/sips into the full
+  macOS asset catalog; the menu bar glyph is a monochrome template rendering of the
+  gold line and dot at 18 pt.
+- PRODUCT_DECISIONS §4 mentions XcodeGen under "Milestone 3" while DEVIN_PROMPT_M2 and
+  BUGS.md bug 12 put it in Milestone 2; the M2 prompt is the direct instruction, so
+  XcodeGen landed here.
+
+### Phase D screens
+- All views live in the SPM `AppUI` library target so CI compiles them and tests can
+  exercise them; `DesignSystem` is a separate target with the §2/§3/§9 tokens.
+- `Docs/design/rendered/` holds REAL window captures of every screen in light and
+  dark, produced by the fixture capture pipeline: the app launches with
+  `-fixtureMode YES -fixtureScreen all -fixtureOutputDir <path>`, builds fixture
+  data in a temporary folder, presents each real window/panel/sheet (appearance
+  forced per window, so ONE launch produces both light and dark) and captures it
+  compositor-level through ScreenCaptureKit. Offscreen ImageRenderer rendering was
+  abandoned because it cannot produce materials, split-view sidebars or attached
+  sheets. The `DowseUITests` XCTest target drives the same pipeline on the macOS
+  CI runner, launching the app through LaunchServices (`open`) so it is its own
+  TCC responsible process — direct spawning inherits the parent's TCC context and
+  XCUIApplication.launch() blocks indefinitely waiting for a capturing app to idle.
+- Capture engines: the pipeline has two, and the choice is deliberate. The DEFAULT
+  renders the real on-screen window's own view hierarchy (cacheDisplay) — it needs
+  no permission of any kind, never prompts, cannot hang, and works identically on a
+  developer machine and a CI runner; layout, sidebars, rows and sheet contents are
+  genuine. Attached sheets are separate windows, so in this engine the undo sheet is
+  captured as its own window rather than composited over the parent, and material
+  blending (compositor work) renders flat. The OPT-IN engine (`-fixtureCaptureEngine
+  sck`) captures compositor-level through ScreenCaptureKit — materials and vibrancy
+  exactly as the user sees them — but requires Screen Capture permission for the
+  responsible process, and because the build is ad-hoc signed the cdhash changes on
+  every rebuild, so macOS re-prompts after each build. SCK is therefore used ONLY
+  to produce the committed canonical renders in Docs/design/rendered/ on a machine
+  where permission has been granted; automated runs (including the UI test locally
+  and on CI) never touch it. When SCK is in use, every call is raced against a
+  timeout because TCC denial is silent: the completion handlers never fire at all.
+  TCC context explains earlier pipeline behaviour: a directly spawned process
+  inherits its parent's TCC responsibility, and XCUIApplication.launch() blocks
+  indefinitely waiting for a capturing app to idle — the UI test therefore spawns
+  the binary directly and manages the process lifecycle itself.
+- The fixture pipeline is compiled out of Release builds entirely: `FixtureCapture`
+  and all launch-argument handling are wrapped in `#if DEBUG` (the Xcode project
+  defines the DEBUG compilation condition for the Debug configuration only, and SPM
+  does the same), so a Release binary ignores `-fixtureMode` and runs as the normal
+  app. `DowseUITests.testReleaseBuildIgnoresFixtureMode` verifies this against a
+  Release-configured build, which CI produces ahead of the UI test step.
+
+- Command Bar warm-open is MEASURED, not structural: the fixture pipeline presents
+  and dismisses the panel repeatedly, timing each warm open with OSLog signpost
+  instrumentation, and writes the median to `warm-open.txt` in the capture output
+  directory. Measured 118 ms median over 10 samples on the development machine
+  (Apple Silicon), inside the 150 ms budget.
+- Lexical search returns in <50 ms on a 50k-file index (test `lexicalSearchIsFastOnLargeIndex`).
+- First run is presented as a sheet over the main window until `hasCompletedFirstRun`
+  is set; hotkey conflict detection uses Carbon registration failure and falls back
+  to ⌃⌥Space, with the full conflict UI in FirstRunView.
+- Ask mode (`?`) and Do mode (`>`) currently render the mode chip and shell; retrieval
+  and dry-run execution are Milestone 3 features (models/indexer), so those views are
+  structural placeholders wired for mode switching only.

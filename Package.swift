@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "LocalMacBrain",
+    name: "Dowse",
     platforms: [
         .macOS(.v15)
     ],
@@ -12,6 +12,8 @@ let package = Package(
         .library(name: "Models", targets: ["Models"]),
         .library(name: "Actions", targets: ["Actions"]),
         .library(name: "Evals", targets: ["Evals"]),
+        .library(name: "DesignSystem", targets: ["DesignSystem"]),
+        .library(name: "AppUI", targets: ["AppUI"]),
         .library(name: "Docs", targets: ["Docs"])
     ],
     dependencies: [
@@ -20,7 +22,7 @@ let package = Package(
     targets: [
         .executableTarget(
             name: "App",
-            dependencies: ["Engine", "Models", "Actions"],
+            dependencies: ["Engine", "Models", "Actions", "AppUI", "DesignSystem"],
             path: "App"
         ),
         .target(
@@ -45,14 +47,26 @@ let package = Package(
             path: "Evals"
         ),
         .target(
+            name: "DesignSystem",
+            path: "DesignSystem"
+        ),
+        .target(
+            name: "AppUI",
+            dependencies: ["Engine", "DesignSystem"],
+            path: "AppUI"
+        ),
+        .target(
             name: "Docs",
             path: "Docs",
-            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md"],
+            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "ACCESSIBILITY.md", "design"],
             sources: ["DocsModule.swift"]
         ),
         .testTarget(
             name: "EngineTests",
-            dependencies: ["Engine"],
+            dependencies: [
+                "Engine",
+                .product(name: "GRDB", package: "grdb-vector")
+            ],
             path: "Tests/EngineTests"
         )
     ]

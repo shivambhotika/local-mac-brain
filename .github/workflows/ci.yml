@@ -15,3 +15,11 @@ jobs:
         run: swift build
       - name: Test
         run: swift test
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build Release (fixture compile-out verification)
+        run: xcodebuild build -project Dowse.xcodeproj -scheme Dowse -configuration Release -destination 'platform=macOS'
+      - name: UI test (fixture capture pipeline)
+        run: xcodebuild test -project Dowse.xcodeproj -scheme Dowse -destination 'platform=macOS' -only-testing:DowseUITests

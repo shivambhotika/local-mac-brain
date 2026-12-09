@@ -1,19 +1,19 @@
-# **Local Mac Brain (Working Title) — Complete Product, Design & Agent Build Specification (Surfaces 1 & 3\)**
+# **Dowse (Working Title) — Complete Product, Design & Agent Build Specification (Surfaces 1 & 3\)**
 
 Date: December 9, 2026 \| Author: Shivam Bhotika \| License: MIT or Apache-2.0 \| Target Platform: Native macOS (macOS 15.0+, optional Foundation Models APIs on macOS 26.0+) \+ Lightweight iOS/Phone Companion over LAN/Tailscale.  
 \|---\|---\|
 
 # **1\. Executive Summary & Core Philosophy**
 
-## **1.1 What Local Mac Brain Is**
+## **1.1 What Dowse Is**
 
-Local Mac Brain is a free, open-source, native macOS intelligence substrate and mobile companion. It delivers fast hybrid retrieval across files, captured screenshots, links, and audio; automates file maintenance behind deterministic dry-run verification; provides instant rollbacks through the Action Ledger, with APFS copy-on-write clones only for chores that change file contents; and exposes verified local desktop context to external tools, system launchers, and coding agents (Claude Code, Codex, OpenCode, Cursor).
+Dowse is a free, open-source, native macOS intelligence substrate and mobile companion. It delivers fast hybrid retrieval across files, captured screenshots, links, and audio; automates file maintenance behind deterministic dry-run verification; provides instant rollbacks through the Action Ledger, with APFS copy-on-write clones only for chores that change file contents; and exposes verified local desktop context to external tools, system launchers, and coding agents (Claude Code, Codex, OpenCode, Cursor).
 
 It operates with zero external servers, zero API keys, and zero telemetry overhead.
 
 ## **1.2 Core Philosophy: Quiet Substrate, Not Another App**
 
-Local Mac Brain runs as a quiet background service rather than a foreground destination app. It respects existing system patterns:
+Dowse runs as a quiet background service rather than a foreground destination app. It respects existing system patterns:
 
 * File System Stability: It never modifies user directory layouts without explicit confirmation. It never touches active development repositories (`.git`, `node_modules`, `DerivedData`, `.build`).  
 * Compatibility: Operates cleanly alongside Finder automation, Hazel rules, and launchers such as Raycast or Alfred.  
@@ -177,7 +177,7 @@ AI Agent (Claude / Cursor) -> MCP JSON-RPC Request -> search_brain / get_active_
 
 ## **Flow E: AI Coding Agent Context Bridging (MCP Server)**
 
-1. Local Mac Brain runs an internal Model Context Protocol (MCP) server accessible via stdio only in v1 (authenticated HTTP over Tailscale is deferred).  
+1. Dowse runs an internal Model Context Protocol (MCP) server accessible via stdio only in v1 (authenticated HTTP over Tailscale is deferred).  
 2. Development tools (Claude Code, Cursor, Codex, OpenCode) register the server configuration.  
 3. Agents query five core capabilities:  
    * `search_brain(query: String, filter: FilterOptions)`: Hybrid search across the local workspace index.  
@@ -419,7 +419,7 @@ CREATE INDEX idx_jobs_processing ON jobs(state, priority, scheduled_at);
 
 ## **6.2 Inode Relinking and File Relocation Tracking**
 
-When files move or change names within Finder, traditional path tracking breaks. Local Mac Brain identifies files with a layered key: a file-reference bookmark first, then inode \+ volume UUID, then path, then content hash. Inodes alone are not enough: Word, Pages, Keynote and most editors save by writing a new file and swapping it in, which gives the file a new inode on every save, and APFS reuses freed inode numbers.
+When files move or change names within Finder, traditional path tracking breaks. Dowse identifies files with a layered key: a file-reference bookmark first, then inode \+ volume UUID, then path, then content hash. Inodes alone are not enough: Word, Pages, Keynote and most editors save by writing a new file and swapping it in, which gives the file a new inode on every save, and APFS reuses freed inode numbers.
 
 1. An `FSEvents` notification triggers on file rename or move events.  
 2. The engine queries the file system via `stat()` or `getattrlist()` to fetch the item's inode.  
@@ -520,7 +520,7 @@ LocalMacBrain/
 # **9\. Copy-Paste Launch Prompt for an Autonomous Coding Agent**
 
 ```
-Read Docs/PRD.md (product scope and acceptance criteria) and Docs/SPEC.md (this engineering spec, which wins on any technical detail), then build Local Mac Brain targeting macOS 15.0+ (with #available(macOS 26.0, *) gates for Apple Foundation Models) using Swift, SwiftUI, AppKit bridges, and GRDB (SQLite WAL with auto_vacuum=INCREMENTAL).
+Read Docs/PRD.md (product scope and acceptance criteria) and Docs/SPEC.md (this engineering spec, which wins on any technical detail), then build Dowse targeting macOS 15.0+ (with #available(macOS 26.0, *) gates for Apple Foundation Models) using Swift, SwiftUI, AppKit bridges, and GRDB (SQLite WAL with auto_vacuum=INCREMENTAL).
 Scope is strictly Surface 1 (Command Bar, Option+Space, split Quick Look preview, ? grounded Q&A with deterministic citations, > dry-run file chores) and Surface 3 (Main Window NavigationSplitView with Inbox, Screenshots, Cleanup & Duplicates, Rules & Chores, and Activity/Storage/Settings). Do not build a standalone menu bar popover UI.
 
 Enforce these invariants from commit 1:

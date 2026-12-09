@@ -56,7 +56,131 @@ public final class BrainDatabase: @unchecked Sendable {
         migrator.registerMigration("schema-v1") { db in
             try db.execute(sql: Self.schemaSQL)
         }
+        migrator.registerMigration("schema-v2") { db in
+            try db.execute(sql: Self.schemaV2SQL)
+        }
+        migrator.registerMigration("schema-v3") { db in
+            // FTS5 over file names and paths so Command Bar lexical search is indexed
+            // rather than a per-row lower() scan (perf gate: <50 ms on 50k files).
+            try db.execute(sql: """
+                CREATE VIRTUAL TABLE IF NOT EXISTS files_fts USING fts5(
+                    file_name,
+                    current_path,
+                    content='files',
+                    content_rowid='rowid',
+                    tokenize='unicode61'
+                );
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_ai AFTER INSERT ON files BEGIN
+                    INSERT INTO files_fts(rowid, file_name, current_path)
+                    VALUES (new.rowid, new.file_name, new.current_path);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_ad AFTER DELETE ON files BEGIN
+                    INSERT INTO files_fts(files_fts, rowid, file_name, current_path)
+                    VALUES ('delete', old.rowid, old.file_name, old.current_path);
+                END;
+                """)
+            try db.execute(sql: """
+                CREATE TRIGGER IF NOT EXISTS files_au AFTER UPDATE ON files BEGIN
+                    INSERT INTO files_fts(files_fts, rowid, file_name, current_path)
+                    VALUES ('delete', old.rowid, old.file_name, old.current_path);
+                    INSERT INTO files_fts(rowid, file_name, current_path)
+                    VALUES (new.rowid, new.file_name, new.current_path);
+                END;
+                """)
+            // Rebuild covers rows created before the triggers existed.
+            try db.execute(sql: "INSERT INTO files_fts(files_fts) VALUES ('rebuild');")
+        }
         try migrator.migrate(queue)
+    }
+
+    private let writeCounterLock = NSLock()
+    private var writeTransactionCounter = 0
+
+    /// Count of write transactions issued through `write`. Used by tests to verify ledger batching.
+    public var writeTransactionCount: Int {
+        writeCounterLock.lock()
+        defer { writeCounterLock.unlock() }
+        return writeTransactionCounter
+    }
+
+    public func resetWriteTransactionCount() {
+        writeCounterLock.lock()
+        writeTransactionCounter = 0
+        writeCounterLock.unlock()
+    }
+
+    /// Performs a write transaction and counts it. Ledger code must use this instead of `queue.write`
+    /// so transaction batching stays measurable.
+    public func write<T>(_ block: (Database) throws -> T) throws -> T {
+        writeCounterLock.lock()
+        writeTransactionCounter += 1
+        writeCounterLock.unlock()
+        return try queue.write(block)
+    }
+
+    // MARK: - Settings
+
+    public func setting(forKey key: String) throws -> String? {
+        try queue.read { db in
+            try SQLRequest<String>(literal: "SELECT value FROM settings WHERE key = \(key)").fetchOne(db)
+        }
+    }
+
+    public func setSetting(_ value: String, forKey key: String) throws {
+        try write { db in
+            try db.execute(literal: """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (\(key), \(value), \(Date().timeIntervalSince1970))
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """)
+        }
+    }
+
+    // MARK: - Network events
+
+    public func insertNetworkEvent(id: String, occurredAt: Double, purpose: String, host: String, outcome: String, byteCount: Int64) throws {
+        try write { db in
+            try db.execute(literal: """
+                INSERT INTO network_events (id, occurred_at, purpose, host, outcome, byte_count)
+                VALUES (\(id), \(occurredAt), \(purpose), \(host), \(outcome), \(byteCount))
+                """)
+        }
+    }
+
+    /// Records a NetworkGate audit event (Settings -> Network live log).
+    public func recordNetworkEvent(_ event: NetworkEvent) throws {
+        try insertNetworkEvent(
+            id: event.id,
+            occurredAt: event.occurredAt,
+            purpose: event.purpose.rawValue,
+            host: event.host,
+            outcome: event.outcome.rawValue,
+            byteCount: event.byteCount
+        )
+    }
+
+    /// Most recent network events, newest first.
+    public func recentNetworkEvents(limit: Int = 100) throws -> [NetworkEvent] {
+        try queue.read { db in
+            try Row.fetchAll(
+                db,
+                sql: "SELECT * FROM network_events ORDER BY occurred_at DESC LIMIT ?",
+                arguments: [limit]
+            ).map { row in
+                NetworkEvent(
+                    id: row["id"],
+                    occurredAt: row["occurred_at"],
+                    purpose: NetworkPurpose(rawValue: row["purpose"]) ?? .updateCheck,
+                    host: row["host"],
+                    outcome: NetworkEventOutcome(rawValue: row["outcome"]) ?? .deniedPurpose,
+                    byteCount: row["byte_count"]
+                )
+            }
+        }
     }
 
     public func pragmaValues() throws -> (journalMode: String, autoVacuum: Int, foreignKeys: Int) {
@@ -207,5 +331,42 @@ public final class BrainDatabase: @unchecked Sendable {
         updated_at REAL NOT NULL
     );
     CREATE INDEX idx_jobs_processing ON jobs(state, priority, scheduled_at);
+    """
+
+    /// Milestone 2 additions. Never edit schema-v1; all changes land in new migrations.
+    public static let schemaV2SQL = """
+    -- Per-entry ordering inside a batch and a per-entry undo state machine
+    ALTER TABLE ledger_entries ADD COLUMN seq INTEGER;
+    ALTER TABLE ledger_entries ADD COLUMN undo_state TEXT NOT NULL DEFAULT 'pending';
+    -- The real Trash location reported by FileManager.trashItem (works for external volumes)
+    ALTER TABLE ledger_entries ADD COLUMN trashed_url TEXT;
+    -- Post-change fingerprint of a content chore, for undo conflict detection
+    ALTER TABLE ledger_entries ADD COLUMN post_change_size INTEGER;
+    ALTER TABLE ledger_entries ADD COLUMN post_change_mtime REAL;
+    ALTER TABLE ledger_entries ADD COLUMN post_change_sha256 TEXT;
+
+    -- Files changed while the app was not watching must be reindexed
+    ALTER TABLE files ADD COLUMN needs_reindex INTEGER NOT NULL DEFAULT 0;
+
+    -- Resumable undo status per batch: none / in_progress / completed / failed
+    ALTER TABLE ledger_batches ADD COLUMN undo_status TEXT NOT NULL DEFAULT 'none';
+
+    -- Persisted app settings (network kill switch, hotkey, first-run state)
+    CREATE TABLE settings (
+        key TEXT PRIMARY KEY NOT NULL,
+        value TEXT NOT NULL,
+        updated_at REAL NOT NULL
+    );
+
+    -- Live network audit log for Settings → Network
+    CREATE TABLE network_events (
+        id TEXT PRIMARY KEY NOT NULL,
+        occurred_at REAL NOT NULL,
+        purpose TEXT NOT NULL,
+        host TEXT NOT NULL,
+        outcome TEXT NOT NULL,
+        byte_count INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX idx_network_events_time ON network_events(occurred_at);
     """
 }

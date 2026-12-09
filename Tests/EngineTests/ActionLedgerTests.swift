@@ -1,4 +1,5 @@
 import Foundation
+import GRDB
 import Testing
 @testable import Engine
 
@@ -433,13 +434,286 @@ func interruptedContentChangeAfterMutationRecoversAndUndoes() throws {
             inodeBefore: identity.inode
         )
 
-        // The mutation lands, then the process "crashes" before the completion entry.
-        try Data("mutated bytes".utf8).write(to: source)
+        // The mutation lands atomically (new inode, as replaceItemAt produces), then the
+        // process "crashes" before the completion entry.
+        try Data("mutated bytes".utf8).write(to: source, options: [.atomic])
         #expect(try String(contentsOf: source, encoding: .utf8) == "mutated bytes")
 
         #expect(try ledger.recoverIncompleteOperations() == 1)
 
         try ledger.undo(batchID: batchID)
         #expect(try String(contentsOf: source, encoding: .utf8) == "original bytes")
+    }
+}
+
+// MARK: - Milestone 2 bug-fix tests
+
+@Test("Undo resumes after being stopped partway")
+func undoResumesAfterPartialStop() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+        let destinationDirectory = workspace.appendingPathComponent("Dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+
+        var plans: [MovePlan] = []
+        for index in 0..<5 {
+            let source = workspace.appendingPathComponent("file-\(index).txt")
+            try writeTestFile(source, contents: "content-\(index)")
+            plans.append(MovePlan(source: source, destination: destinationDirectory.appendingPathComponent("file-\(index).txt")))
+        }
+        let batchID = try ledger.executeMoves(plans, intentDescription: "Move five")
+
+        // Simulate a stopped undo: the first two entries in undo order (seq DESC) are already undone.
+        let rows = try database.queue.read { db in
+            try Row.fetchAll(db, sql: "SELECT id FROM ledger_entries WHERE operation_type = 'move' ORDER BY seq DESC LIMIT 2")
+        }
+        for row in rows {
+            let id: String = row["id"]
+            try database.write { db in
+                try db.execute(literal: "UPDATE ledger_entries SET undo_state = 'undone' WHERE id = \(id)")
+            }
+        }
+        // Move those two files back manually to match the simulated state.
+        for index in 3..<5 {
+            let original = workspace.appendingPathComponent("file-\(index).txt")
+            let moved = destinationDirectory.appendingPathComponent("file-\(index).txt")
+            try FileManager.default.moveItem(at: moved, to: original)
+        }
+
+        let report = try ledger.undo(batchID: batchID)
+        #expect(report.undone == 3)
+        #expect(report.failed == 0)
+        for index in 0..<5 {
+            #expect(FileManager.default.fileExists(atPath: workspace.appendingPathComponent("file-\(index).txt").path))
+        }
+
+        // Idempotent: running undo again changes nothing and does not throw.
+        let second = try ledger.undo(batchID: batchID)
+        #expect(second.undone == 0)
+        #expect(second.failed == 0)
+    }
+}
+
+@Test("Undo of a content chore after a later edit is a conflict, never an overwrite")
+func undoContentChangeAfterLaterEditConflicts() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+        let file = workspace.appendingPathComponent("doc.txt")
+        try writeTestFile(file, contents: "original")
+
+        let batchID = try ledger.performContentChange(at: file, intentDescription: "chore") { url in
+            try Data("chore output".utf8).write(to: url)
+        }
+        #expect(try String(contentsOf: file, encoding: .utf8) == "chore output")
+
+        // The user edits the file after the chore.
+        try Data("user later edit".utf8).write(to: file, options: [.atomic])
+
+        let report = try ledger.undo(batchID: batchID)
+        #expect(report.conflicts.isEmpty == false)
+        #expect(report.conflicts.first?.kind == .editedSince)
+        // Default resolution keeps the user's edits; the snapshot is never restored over them.
+        #expect(try String(contentsOf: file, encoding: .utf8) == "user later edit")
+
+        // An explicit replace resolution is the only way the snapshot comes back.
+        guard let entryID = report.conflicts.first?.entryID else {
+            Issue.record("missing conflict entry")
+            return
+        }
+        // The first pass skipped the entry; re-mark it pending as the undo sheet would for a chosen resolution.
+        try database.write { db in
+            try db.execute(literal: "UPDATE ledger_entries SET undo_state = 'pending' WHERE id = \(entryID)")
+        }
+        let second = try ledger.undo(batchID: batchID, resolutions: [entryID: .replace])
+        #expect(second.undone == 1)
+        #expect(try String(contentsOf: file, encoding: .utf8) == "original")
+    }
+}
+
+@Test("Undo with the original path occupied keeps both files")
+func undoMoveWithOccupiedSourceKeepsBoth() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+        let source = workspace.appendingPathComponent("report.txt")
+        let destinationDirectory = workspace.appendingPathComponent("Dest", isDirectory: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+        let destination = destinationDirectory.appendingPathComponent("report.txt")
+        try writeTestFile(source, contents: "the original file")
+
+        let batchID = try ledger.executeMoves(
+            [MovePlan(source: source, destination: destination)],
+            intentDescription: "Move report"
+        )
+
+        // A different file now sits at the original path.
+        try writeTestFile(source, contents: "a newer different file")
+
+        let report = try ledger.undo(batchID: batchID)
+        #expect(report.conflicts.first?.kind == .nameTaken)
+        #expect(report.undone == 1)
+        // Keep both: the occupant is untouched, the moved file returns as "report 2.txt".
+        #expect(try String(contentsOf: source, encoding: .utf8) == "a newer different file")
+        let keptBoth = workspace.appendingPathComponent("report 2.txt")
+        #expect(FileManager.default.fileExists(atPath: keptBoth.path))
+        #expect(try String(contentsOf: keptBoth, encoding: .utf8) == "the original file")
+    }
+}
+
+@Test("Undo order follows seq even when rowids are out of order")
+func undoOrderFollowsSeq() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+
+        // Two moves whose undo order matters: file1 A->B, file2 C->A.
+        // Correct undo order (file2 first) frees A before file1 returns; wrong order hits a conflict.
+        let pathA = workspace.appendingPathComponent("a.txt")
+        let pathB = workspace.appendingPathComponent("b.txt")
+        let pathC = workspace.appendingPathComponent("c.txt")
+        try writeTestFile(pathA, contents: "file one")
+        try writeTestFile(pathC, contents: "file two")
+
+        let batchID = UUID()
+        try ledger.insertBatch(id: batchID, intentDescription: "swap-ish", initiatedBy: "test")
+        let identityA = try FileSystemUtilities.captureFileIdentity(at: pathA)
+        let identityC = try FileSystemUtilities.captureFileIdentity(at: pathC)
+
+        // Perform the moves manually.
+        try FileManager.default.moveItem(at: pathA, to: pathB)
+        try FileManager.default.moveItem(at: pathC, to: pathA)
+
+        // Insert completion entries with rowids in the WRONG order:
+        // seq 2 (must undo first) inserted before seq 1.
+        let firstInserted = try ledger.insertEntry(
+            batchID: batchID,
+            operationType: .move,
+            sourcePath: pathC.path,
+            destinationPath: pathA.path,
+            volumeUUID: identityC.volumeUUID,
+            inodeBefore: identityC.inode
+        )
+        let secondInserted = try ledger.insertEntry(
+            batchID: batchID,
+            operationType: .move,
+            sourcePath: pathA.path,
+            destinationPath: pathB.path,
+            volumeUUID: identityA.volumeUUID,
+            inodeBefore: identityA.inode
+        )
+        // Force seqs out of rowid order: the later-rowid entry gets the LOWER seq.
+        try database.write { db in
+            try db.execute(literal: "UPDATE ledger_entries SET seq = 2 WHERE id = \(firstInserted.uuidString)")
+            try db.execute(literal: "UPDATE ledger_entries SET seq = 1 WHERE id = \(secondInserted.uuidString)")
+        }
+
+        let report = try ledger.undo(batchID: batchID)
+        // With seq ordering (2 first: c.txt goes back to c, then b.txt back to a) there is no conflict.
+        #expect(report.conflicts.isEmpty)
+        #expect(report.undone == 2)
+        #expect(try String(contentsOf: pathA, encoding: .utf8) == "file one")
+        #expect(try String(contentsOf: pathC, encoding: .utf8) == "file two")
+    }
+}
+
+@Test("A batch of 1000 moves writes in 10 or fewer transactions")
+func thousandMovesUseFewTransactions() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+        let sourceDirectory = workspace.appendingPathComponent("Sources", isDirectory: true)
+        let destinationDirectory = workspace.appendingPathComponent("Destinations", isDirectory: true)
+        try FileManager.default.createDirectory(at: sourceDirectory, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destinationDirectory, withIntermediateDirectories: true)
+
+        var plans: [MovePlan] = []
+        for index in 0..<1000 {
+            let source = sourceDirectory.appendingPathComponent("f-\(index).txt")
+            try Data("x".utf8).write(to: source)
+            plans.append(MovePlan(source: source, destination: destinationDirectory.appendingPathComponent("f-\(index).txt")))
+        }
+
+        database.resetWriteTransactionCount()
+        _ = try ledger.executeMoves(plans, intentDescription: "Move 1000")
+        let count = database.writeTransactionCount
+        #expect(count <= 10, "expected <= 10 write transactions, got \(count)")
+    }
+}
+
+// MARK: - DMG volume tests (bugs 7 and 11); skipped silently when hdiutil is unavailable
+
+private func withMountedDMG<T>(_ workspace: URL, _ body: (URL) throws -> T) throws -> T? {
+    let dmg = workspace.appendingPathComponent("test.dmg")
+    let create = Process()
+    create.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+    create.arguments = ["create", "-size", "10m", "-fs", "APFS", "-volname", "DowseTestVol", dmg.path]
+    create.standardOutput = FileHandle.nullDevice
+    create.standardError = FileHandle.nullDevice
+    do {
+        try create.run()
+        create.waitUntilExit()
+    } catch {
+        return nil
+    }
+    guard create.terminationStatus == 0 else { return nil }
+
+    let attach = Process()
+    attach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+    attach.arguments = ["attach", dmg.path, "-nobrowse", "-quiet"]
+    try? attach.run()
+    attach.waitUntilExit()
+    guard attach.terminationStatus == 0 else { return nil }
+
+    let mountPoint = URL(fileURLWithPath: "/Volumes/DowseTestVol", isDirectory: true)
+    defer {
+        let detach = Process()
+        detach.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        detach.arguments = ["detach", mountPoint.path, "-quiet", "-force"]
+        try? detach.run()
+        detach.waitUntilExit()
+    }
+    return try body(mountPoint)
+}
+
+@Test("Snapshot of a file on an external volume is created on the same volume")
+func snapshotStaysOnSameVolume() throws {
+    try withTemporaryWorkspace { workspace in
+        let mounted = try withMountedDMG(workspace) { mountPoint -> Bool in
+            let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+            let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+            let file = mountPoint.appendingPathComponent("external.txt")
+            try writeTestFile(file, contents: "external content")
+
+            let batchID = try ledger.performContentChange(at: file, intentDescription: "change external") { url in
+                try Data("changed".utf8).write(to: url)
+            }
+            _ = batchID
+            let snapshotsDir = mountPoint.appendingPathComponent(".dowse-snapshots", isDirectory: true)
+            return FileManager.default.fileExists(atPath: snapshotsDir.path)
+        }
+        guard let outcome = mounted else { return } // hdiutil unavailable; skip
+        #expect(outcome == true)
+    }
+}
+
+@Test("Trash and undo on an external volume restore from that volume's Trashes")
+func trashUndoOnExternalVolume() throws {
+    try withTemporaryWorkspace { workspace in
+        let mounted = try withMountedDMG(workspace) { mountPoint -> Bool in
+            let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+            let ledger = ActionLedger(database: database, snapshotRoot: workspace.appendingPathComponent("snapshots"))
+            let file = mountPoint.appendingPathComponent("trashme-\(UUID().uuidString).txt")
+            try writeTestFile(file, contents: "external trash")
+
+            let batchID = try ledger.executeTrash([TrashPlan(source: file)], intentDescription: "trash external")
+            #expect(!FileManager.default.fileExists(atPath: file.path))
+
+            try ledger.undo(batchID: batchID)
+            return FileManager.default.fileExists(atPath: file.path)
+        }
+        guard let outcome = mounted else { return } // hdiutil unavailable; skip
+        #expect(outcome == true)
     }
 }
