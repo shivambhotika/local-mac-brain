@@ -63,7 +63,7 @@ let package = Package(
         .target(
             name: "Docs",
             path: "Docs",
-            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "design"],
+            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "ACCESSIBILITY.md", "design"],
             sources: ["DocsModule.swift"]
         ),
         .testTarget(
