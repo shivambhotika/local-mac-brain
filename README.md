@@ -1,4 +1,4 @@
-# Local Mac Brain
+# Dowse
 
 A free, open-source, local-first Mac app that finds anything on your Mac, keeps it tidy and does file chores safely, all on-device.
 

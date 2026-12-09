@@ -2,7 +2,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "LocalMacBrain",
+    name: "Dowse",
     platforms: [
         .macOS(.v15)
     ],

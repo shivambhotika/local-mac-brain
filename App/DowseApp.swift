@@ -4,14 +4,14 @@ import Models
 import Actions
 
 @main
-struct LocalMacBrainApp: App {
+struct DowseApp: App {
     var body: some Scene {
-        WindowGroup("Local Mac Brain") {
+        WindowGroup("Dowse") {
             VStack(spacing: 16) {
                 Image(systemName: "brain")
                     .font(.system(size: 44))
                     .accessibilityHidden(true)
-                Text("Local Mac Brain")
+                Text("Dowse")
                     .font(.title)
                 Text("Milestone 1 foundation build")
                     .foregroundStyle(.secondary)
