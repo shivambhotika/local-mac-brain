@@ -31,6 +31,15 @@ public struct Job: FetchableRecord, Sendable {
     public let state: JobState
     public let retryCount: Int
 
+    public init(id: String, type: JobType, payload: [String: String], priority: Int, state: JobState, retryCount: Int) {
+        self.id = id
+        self.type = type
+        self.payload = payload
+        self.priority = priority
+        self.state = state
+        self.retryCount = retryCount
+    }
+
     public init(row: Row) throws {
         id = row["id"]
         type = JobType(rawValue: row["job_type"]) ?? .indexFile
@@ -39,6 +48,13 @@ public struct Job: FetchableRecord, Sendable {
         priority = row["priority"]
         state = JobState(rawValue: row["state"]) ?? .queued
         retryCount = row["retry_count"]
+    }
+}
+
+extension Job {
+    /// Direct construction for tests; production jobs always come from table rows.
+    public static func testMake(id: String, type: JobType, payload: [String: String]) -> Job {
+        Job(id: id, type: type, payload: payload, priority: 0, state: .queued, retryCount: 0)
     }
 }
 

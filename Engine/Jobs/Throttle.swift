@@ -84,7 +84,7 @@ public struct ThrottleProbe: Sendable {
             readLowPowerMode: { ProcessInfo.processInfo.isLowPowerModeEnabled },
             readThermalState: { ProcessInfo.processInfo.thermalState },
             readLidClosed: { SystemPowerState.lidClosed() },
-            readNetworkCostly: { false }  // costly-path detection lands with NWPathMonitor in the embedding phase
+            readNetworkCostly: { false }  // costly-path detection lands in the embedding phase
         )
     }
 }

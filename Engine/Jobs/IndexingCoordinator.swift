@@ -19,13 +19,13 @@ public final class IndexingCoordinator: @unchecked Sendable {
         }
     }
 
-    private let database: BrainDatabase
-    private let identityStore: FileIdentityStore
+    let database: BrainDatabase
+    let identityStore: FileIdentityStore
     private let jobQueue: JobQueue
     private let throttleProbe: ThrottleProbe
     private let exclusions: ExclusionRules
 
-    private var handlers: [JobType: @Sendable (Job) throws -> Void] = [:]
+    private var handlers: [JobType: @Sendable (Job) async throws -> Void] = [:]
     private var workerTask: Task<Void, Never>?
     private let progressLock = NSLock()
     private var progressHandlers: [@Sendable (Progress) -> Void] = []
@@ -42,7 +42,7 @@ public final class IndexingCoordinator: @unchecked Sendable {
         jobQueue
     }
 
-    public func registerHandler(_ type: JobType, handler: @escaping @Sendable (Job) throws -> Void) {
+    public func registerHandler(_ type: JobType, handler: @escaping @Sendable (Job) async throws -> Void) {
         handlers[type] = handler
     }
 
@@ -151,7 +151,7 @@ public final class IndexingCoordinator: @unchecked Sendable {
                     }
                     await self.emitProgress(pauseReason: nil)
                     do {
-                        try self.execute(job)
+                        try await self.execute(job)
                         try self.jobQueue.complete(job.id)
                     } catch {
                         try self.jobQueue.fail(job.id)
@@ -171,13 +171,23 @@ public final class IndexingCoordinator: @unchecked Sendable {
     /// The built-in indexFile handler: register identity, then chain extraction.
     /// Later phases register handlers for extractAndChunk / embedChunks / removeFile;
     /// an unhandled type completes without error so the queue never stalls.
-    private func execute(_ job: Job) throws {
+    private func execute(_ job: Job) async throws {
         if let handler = handlers[job.type] {
-            try handler(job)
+            try await handler(job)
             return
         }
         if job.type == .indexFile, let path = job.payload["path"] {
-            _ = try identityStore.registerFile(at: URL(fileURLWithPath: path))
+            // Default chain step: identify, then extraction picks it up. The payload
+            // gains the stable fileID so later steps never re-stat identity.
+            let record = try identityStore.registerFile(at: URL(fileURLWithPath: path))
+            _ = try jobQueue.enqueueUnique(type: .extractAndChunk, payload: ["fileID": record.id, "path": path], priority: job.priority)
+        }
+        if job.type == .removeFile, let fileID = job.payload["fileID"] {
+            // Chunk rows cascade through the foreign key, so content and name
+            // disappear from search together.
+            try database.write { db in
+                try db.execute(literal: "DELETE FROM files WHERE id = \(fileID)")
+            }
         }
     }
 

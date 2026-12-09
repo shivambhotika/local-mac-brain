@@ -94,6 +94,12 @@ public final class BrainDatabase: @unchecked Sendable {
             // Rebuild covers rows created before the triggers existed.
             try db.execute(sql: "INSERT INTO files_fts(files_fts) VALUES ('rebuild');")
         }
+        migrator.registerMigration("schema-v4") { db in
+            // Line ranges are the citation unit for plain text and code, complementing
+            // page_number (PDF) and media_timestamp_ms (audio/video) from SPEC 6.1.
+            try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_start INTEGER;")
+            try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_end INTEGER;")
+        }
         try migrator.migrate(queue)
     }
 
