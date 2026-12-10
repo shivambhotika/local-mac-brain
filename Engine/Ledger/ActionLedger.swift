@@ -50,6 +50,9 @@ public enum LedgerOperationType: String, Equatable, Sendable {
     case contentChangeIntent = "content_change_intent"
     case contentChangeCancelled = "content_change_cancelled"
     case contentChangeAttentionRequired = "content_change_attention_required"
+    case create
+    case createIntent = "create_intent"
+    case createCancelled = "create_cancelled"
 }
 
 /// Per-entry undo state machine (review bug 1). Terminal states: undone / skipped / failed.
@@ -598,6 +601,92 @@ public final class ActionLedger: @unchecked Sendable {
     }
 
     /// Recent batches, newest first, for History.
+    /// A file created by a chore: content already staged atomically at `staging`,
+    /// moved into `destination` by the ledger so the batch record covers placement.
+    public struct CreationPlan: Equatable, Sendable {
+        public var staging: URL
+        public var destination: URL
+
+        public init(staging: URL, destination: URL) {
+            self.staging = staging
+            self.destination = destination
+        }
+    }
+
+    /// Creation batches: files that did not exist before the chore. Undo means moving
+    /// the created file to the trash — but only when it still matches the fingerprint
+    /// recorded at creation; a file the user edited since is a conflict, never silently
+    /// destroyed (same contract as content_change).
+    @discardableResult
+    public func executeCreation(
+        _ plans: [CreationPlan],
+        intentDescription: String,
+        initiatedBy: String = "user"
+    ) throws -> UUID {
+        guard !plans.isEmpty else {
+            throw LedgerError.emptyBatch
+        }
+        var destinations = Set<String>()
+        for plan in plans {
+            let destinationPath = FileSystemUtilities.standardizedPath(for: plan.destination)
+            let stagingPath = FileSystemUtilities.standardizedPath(for: plan.staging)
+            guard fileManager.fileExists(atPath: stagingPath) else {
+                throw LedgerError.sourceMissing(stagingPath)
+            }
+            guard !fileManager.fileExists(atPath: destinationPath) else {
+                throw LedgerError.destinationAlreadyExists(destinationPath)
+            }
+            guard destinations.insert(destinationPath).inserted else {
+                throw LedgerError.duplicateDestination(destinationPath)
+            }
+        }
+
+        let batchID = UUID()
+        do {
+            try insertBatchAndEntries(
+                batchID: batchID,
+                intentDescription: intentDescription,
+                initiatedBy: initiatedBy,
+                entries: try plans.map { plan in
+                    let stagingIdentity = try FileSystemUtilities.captureFileIdentity(at: plan.staging)
+                    return PendingEntry(
+                        operationType: .createIntent,
+                        sourcePath: FileSystemUtilities.standardizedPath(for: plan.staging),
+                        destinationPath: FileSystemUtilities.standardizedPath(for: plan.destination),
+                        apfsClonePath: nil,
+                        fileID: nil,
+                        volumeUUID: stagingIdentity.volumeUUID,
+                        inodeBefore: stagingIdentity.inode,
+                        trashedURL: nil,
+                        postChangeSize: nil,
+                        postChangeMtime: nil,
+                        postChangeSHA256: nil
+                    )
+                }
+            )
+            for plan in plans {
+                let destinationPath = FileSystemUtilities.standardizedPath(for: plan.destination)
+                try fileManager.createDirectory(at: plan.destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fileManager.moveItem(at: plan.staging, to: plan.destination)
+                let identity = try FileSystemUtilities.captureFileIdentity(at: plan.destination)
+                let sha = try? FileIdentityStore.sha256Hex(for: plan.destination)
+                try insertEntry(
+                    batchID: batchID,
+                    operationType: .create,
+                    sourcePath: destinationPath,
+                    destinationPath: destinationPath,
+                    volumeUUID: identity.volumeUUID,
+                    inodeBefore: identity.inode,
+                    postChangeSize: identity.byteSize,
+                    postChangeSHA256: sha
+                )
+            }
+        } catch {
+            throw wrapBatchError(error, batchID: batchID, operation: "create")
+        }
+        return batchID
+    }
+
     public func recentBatches(limit: Int = 50) throws -> [BatchSummary] {
         try database.queue.read { db in
             try Row.fetchAll(
@@ -606,7 +695,7 @@ public final class ActionLedger: @unchecked Sendable {
                     SELECT b.id, b.intent_description, b.applied_at, b.is_reverted,
                            COUNT(e.id) AS entry_count
                     FROM ledger_batches b
-                    LEFT JOIN ledger_entries e ON e.batch_id = b.id AND e.operation_type IN ('move', 'trash', 'content_change')
+                    LEFT JOIN ledger_entries e ON e.batch_id = b.id AND e.operation_type IN ('move', 'trash', 'content_change', 'create')
                     GROUP BY b.id
                     ORDER BY b.applied_at DESC
                     LIMIT ?
@@ -729,9 +818,38 @@ public final class ActionLedger: @unchecked Sendable {
                 return .ready
             }
             return .conflict(.editedSince)
+        case .create:
+            let createdPath = entry.destinationPath ?? entry.sourcePath
+            guard fileManager.fileExists(atPath: createdPath) else {
+                // Already gone — nothing left to undo, which is a successful no-op.
+                return .ready
+            }
+            if creationFingerprintMatches(entry, path: createdPath) {
+                return .ready
+            }
+            return .conflict(.editedSince)
         default:
             return .unavailable("unsupported operation")
         }
+    }
+
+    /// Creation fingerprints key on the destination path rather than the source.
+    private func creationFingerprintMatches(_ entry: LedgerEntry, path: String) -> Bool {
+        guard let size = entry.postChangeSize else {
+            return true
+        }
+        guard let identity = try? FileSystemUtilities.captureFileIdentity(at: URL(fileURLWithPath: path)) else {
+            return false
+        }
+        guard identity.byteSize == size else {
+            return false
+        }
+        if let expectedSHA = entry.postChangeSHA256,
+           let liveSHA = try? FileIdentityStore.sha256Hex(for: URL(fileURLWithPath: path)),
+           liveSHA != expectedSHA {
+            return false
+        }
+        return true
     }
 
     /// True when the live file still matches the post-chore fingerprint recorded in the ledger.
@@ -778,6 +896,12 @@ public final class ActionLedger: @unchecked Sendable {
                     from: URL(fileURLWithPath: clonePath),
                     to: URL(fileURLWithPath: entry.sourcePath)
                 )
+            case .create:
+                let createdPath = entry.destinationPath ?? entry.sourcePath
+                if fileManager.fileExists(atPath: createdPath) {
+                    var resultingURL: NSURL?
+                    try fileManager.trashItem(at: URL(fileURLWithPath: createdPath), resultingItemURL: &resultingURL)
+                }
             default:
                 break
             }
@@ -851,7 +975,7 @@ public final class ActionLedger: @unchecked Sendable {
                 SQLRequest<Row>(literal: """
                     SELECT * FROM ledger_entries
                     WHERE batch_id = \(batchID.uuidString)
-                    AND operation_type IN ('move', 'trash', 'content_change')
+                    AND operation_type IN ('move', 'trash', 'content_change', 'create')
                     AND undo_state = 'pending'
                     ORDER BY seq DESC
                     """)

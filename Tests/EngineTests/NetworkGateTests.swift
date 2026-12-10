@@ -185,7 +185,10 @@ func noDirectFileMutationOutsideActionLedger() throws {
             // ModelDownloadManager.swift manages app-owned model weights inside
             // Application Support — not user files, so undo semantics don't apply;
             // the SHA-256 verification gate is its integrity story instead.
-            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" || fileURL.lastPathComponent == "ModelDownloadManager.swift" {
+            // ChoreExecutor.swift writes only inside FileManager.temporaryDirectory
+            // (transform staging); user-visible placement is exclusively through
+            // ledger.executeCreation, which is where undo semantics attach.
+            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" || fileURL.lastPathComponent == "ModelDownloadManager.swift" || fileURL.lastPathComponent == "ChoreExecutor.swift" {
                 continue
             }
             let contents = try String(contentsOf: fileURL, encoding: .utf8)
