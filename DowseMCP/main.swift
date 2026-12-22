@@ -131,6 +131,16 @@ struct DowseMCPMain {
                 ]
             ],
             [
+                "name": "get_project_context",
+                "description": "Retrieve key agent-onboarding files (README.md, AGENTS.md, CLAUDE.md, PRODUCT.md, SPEC.md, PRD.md) from Dowse's local index.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "project": ["type": "string", "description": "Optional folder/project name filter"]
+                    ]
+                ]
+            ],
+            [
                 "name": "propose_move",
                 "description": "Propose moving an indexed file to a new destination. NEVER moves the file directly — queues a proposal for the user to approve inside Dowse.",
                 "inputSchema": [
@@ -280,6 +290,23 @@ struct DowseMCPMain {
                 }
             }) ?? []
             return lines.isEmpty ? "No indexed files yet." : lines.joined(separator: "\n")
+
+        case "get_project_context":
+            let projectFilter = (query ?? targetPath ?? "").lowercased()
+            struct DocRow: Sendable { let name: String; let path: String; let size: Int64 }
+            let docs: [DocRow] = (try? await database.queue.read { db in
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT file_name, current_path, byte_size FROM files
+                    WHERE is_deleted = 0
+                    AND lower(file_name) IN ('readme.md','agents.md','claude.md','product.md','spec.md','prd.md','decisions.md','design.md')
+                    ORDER BY modified_at DESC LIMIT 30
+                    """)
+                return rows.map { DocRow(name: $0["file_name"], path: $0["current_path"], size: $0["byte_size"]) }
+            }) ?? []
+            let matched = projectFilter.isEmpty ? docs : docs.filter { $0.path.lowercased().contains(projectFilter) }
+            MCPAuditLog.record(database: database, tool: "get_project_context", summary: projectFilter.isEmpty ? "all" : projectFilter)
+            if matched.isEmpty { return "No matching project context docs found in Dowse's index." }
+            return matched.map { "- \($0.name) (\($0.size) bytes) — \($0.path)" }.joined(separator: "\n")
 
         case "propose_move":
             guard let src = targetPath, let dest = destination, let why = reason else {

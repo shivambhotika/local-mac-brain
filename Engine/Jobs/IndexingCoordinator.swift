@@ -89,7 +89,7 @@ public final class IndexingCoordinator: @unchecked Sendable {
                 _ = try jobQueue.enqueueUnique(
                     type: .indexFile,
                     payload: ["path": path, "rootID": root.id],
-                    priority: JobQueue.priority(forModifiedAt: modified, now: now)
+                    priority: IndexingPriority.jobPriority(forPath: path, modifiedAt: modified, now: now)
                 )
                 enqueued += 1
             }

@@ -308,7 +308,15 @@ final class CompanionServer: @unchecked Sendable {
                     )
                 }
             }) ?? []
-            let filtered = fetchedRows.filter { Self.matchesKind(ext: $0.ext, fileName: $0.fileName, filter: kindFilter) }.prefix(limit)
+            let filtered = fetchedRows
+                .filter { Self.matchesKind(ext: $0.ext, fileName: $0.fileName, filter: kindFilter) }
+                .sorted { a, b in
+                    let ta = IndexingPriority.tier(forPath: a.path)
+                    let tb = IndexingPriority.tier(forPath: b.path)
+                    if ta != tb { return ta > tb }
+                    return a.modifiedAt > b.modifiedAt
+                }
+                .prefix(limit)
             let rows: [[String: Any]] = filtered.map { r in
                 ["fileID": r.fileID, "fileName": r.fileName, "path": r.path, "ext": r.ext, "byteSize": r.byteSize, "modifiedAt": r.modifiedAt]
             }
