@@ -63,38 +63,29 @@ public final class IndexingCoordinator: @unchecked Sendable {
         let now = Date().timeIntervalSince1970
         let fm = FileManager.default
 
-        // Pass 1 (instant, shallow-first): register real top-level & depth-1 files
+        // Pass 1 (instant, shallow-first, depth 0..3): register real personal files
         // across EVERY root first — including iCloud dataless placeholders — so
-        // urgent personal docs (1Password, GST returns, passports, receipts) become
-        // searchable in < 1 second instead of waiting behind deep project folders.
+        // nested Essentials folders (e.g. Documents/Essentials/Shivam Bhotika/...)
+        // become searchable in < 1 second without waiting behind deep repo trees.
         var pass1URLs: [URL] = []
-        for root in roots {
-            let rootURL = URL(fileURLWithPath: root.path, isDirectory: true)
-            guard let topItems = try? fm.contentsOfDirectory(
-                at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey],
-                options: [.skipsHiddenFiles]
-            ) else { continue }
-            for item in topItems {
+        let keys: [URLResourceKey] = [.isDirectoryKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey]
+        func collectShallow(dir: URL, depth: Int) {
+            guard depth <= 3,
+                  let items = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: keys, options: [.skipsHiddenFiles]) else {
+                return
+            }
+            for item in items {
                 if exclusions.isExcluded(path: item.path) { continue }
                 let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-                if !isDir {
-                    pass1URLs.append(item)
+                if isDir {
+                    collectShallow(dir: item, depth: depth + 1)
                 } else {
-                    // One level deep covers Documents/Taxes, Downloads/Receipts, etc.
-                    if let children = try? fm.contentsOfDirectory(
-                        at: item,
-                        includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey],
-                        options: [.skipsHiddenFiles]
-                    ) {
-                        for child in children where !exclusions.isExcluded(path: child.path) {
-                            if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
-                                pass1URLs.append(child)
-                            }
-                        }
-                    }
+                    pass1URLs.append(item)
                 }
             }
+        }
+        for root in roots {
+            collectShallow(dir: URL(fileURLWithPath: root.path, isDirectory: true), depth: 0)
         }
         if !pass1URLs.isEmpty {
             _ = try? identityStore.registerFiles(at: pass1URLs)

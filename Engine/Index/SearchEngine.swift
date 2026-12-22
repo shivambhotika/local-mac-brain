@@ -38,9 +38,14 @@ public struct SearchEngine: Sendable {
     }
 
     public func search(parsed: ParsedQuery, limit: Int = 24) throws -> [FileSearchResult] {
-        let terms = parsed.freeText.split(whereSeparator: \.isWhitespace).map(String.init)
-        let matchQuery = terms
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))*\"" }
+        let terms = parsed.freeText.lowercased().split(whereSeparator: \.isWhitespace).map(String.init)
+        let expandedGroups = terms.map { Self.spellingVariants(for: $0) }
+        let matchQuery = expandedGroups
+            .map { group in
+                let orGroup = group.map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))\"*" }
+                    .joined(separator: " OR ")
+                return group.count > 1 ? "(\(orGroup))" : orGroup
+            }
             .joined(separator: " ")
         var filters = ["files.is_deleted = 0"]
         var arguments: StatementArguments = []
@@ -48,26 +53,34 @@ public struct SearchEngine: Sendable {
             filters.append("files_fts MATCH ?")
             arguments += [matchQuery]
         }
+        var extraFilters: [String] = []
+        var extraArgs: StatementArguments = []
         if let kind = parsed.kindFilter {
-            filters.append("lower(files.file_extension) = ?")
-            arguments += [kind]
+            extraFilters.append("lower(files.file_extension) = ?")
+            extraArgs += [kind]
         }
         if let folder = parsed.folderFilter {
-            filters.append("instr(lower(files.current_path), ?) > 0")
-            arguments += [folder.lowercased()]
+            extraFilters.append("instr(lower(files.current_path), ?) > 0")
+            extraArgs += [folder.lowercased()]
         }
         if let after = parsed.modifiedAfter {
-            filters.append("files.modified_at >= ?")
-            arguments += [after]
+            extraFilters.append("files.modified_at >= ?")
+            extraArgs += [after]
         }
         if let before = parsed.modifiedBefore {
-            filters.append("files.modified_at < ?")
-            arguments += [before]
+            extraFilters.append("files.modified_at < ?")
+            extraArgs += [before]
         }
+        filters.append(contentsOf: extraFilters)
+        arguments += extraArgs
         arguments += [limit]
         let join = terms.isEmpty ? "" : "JOIN files_fts ON files.rowid = files_fts.rowid"
         let ordering = terms.isEmpty ? "files.modified_at DESC, files.file_name" : "length(files.file_name), files.file_name"
         return try database.queue.read { db in
+            var seen = Set<String>()
+            var results: [FileSearchResult] = []
+            let highlightTerms = expandedGroups.flatMap { $0 }
+
             let rows = try Row.fetchAll(db, sql: """
                 SELECT files.id, files.file_name, files.current_path, files.file_extension, files.byte_size
                 FROM files \(join)
@@ -75,17 +88,70 @@ public struct SearchEngine: Sendable {
                 ORDER BY \(ordering)
                 LIMIT ?
                 """, arguments: arguments)
-            return rows.map { row in
-                let name: String = row["file_name"]
-                return FileSearchResult(
-                    id: row["id"],
-                    fileName: name,
-                    path: row["current_path"],
-                    fileExtension: row["file_extension"],
-                    byteSize: row["byte_size"],
-                    matchRanges: Self.matchRanges(in: name, terms: terms)
-                )
+            for row in rows {
+                let id: String = row["id"]
+                if seen.insert(id).inserted {
+                    let name: String = row["file_name"]
+                    results.append(FileSearchResult(
+                        id: id,
+                        fileName: name,
+                        path: row["current_path"],
+                        fileExtension: row["file_extension"],
+                        byteSize: row["byte_size"],
+                        matchRanges: Self.matchRanges(in: name, terms: highlightTerms)
+                    ))
+                }
             }
+
+            // Substring LIKE fallback catches underscore/CamelCase names that FTS5 unicode61
+            // merges into one token (e.g. ShivamBhotika_Aadhar.pdf, ShivamBhotika_DriversLicense.pdf).
+            if !terms.isEmpty && results.count < limit {
+                var likeFilters = ["files.is_deleted = 0"] + extraFilters
+                var likeArgs: StatementArguments = extraArgs
+                for group in expandedGroups {
+                    let groupSQL = group.map { _ in "(lower(files.file_name) LIKE ? OR lower(files.current_path) LIKE ?)" }.joined(separator: " OR ")
+                    likeFilters.append("(\(groupSQL))")
+                    for v in group {
+                        let pat = "%\(v)%"
+                        likeArgs += [pat, pat]
+                    }
+                }
+                likeArgs += [limit]
+                let likeRows = try Row.fetchAll(db, sql: """
+                    SELECT files.id, files.file_name, files.current_path, files.file_extension, files.byte_size
+                    FROM files
+                    WHERE \(likeFilters.joined(separator: " AND "))
+                    ORDER BY length(files.file_name), files.file_name
+                    LIMIT ?
+                    """, arguments: likeArgs)
+                for row in likeRows {
+                    let id: String = row["id"]
+                    if seen.insert(id).inserted {
+                        let name: String = row["file_name"]
+                        results.append(FileSearchResult(
+                            id: id,
+                            fileName: name,
+                            path: row["current_path"],
+                            fileExtension: row["file_extension"],
+                            byteSize: row["byte_size"],
+                            matchRanges: Self.matchRanges(in: name, terms: highlightTerms)
+                        ))
+                        if results.count >= limit { break }
+                    }
+                }
+            }
+            return results
+        }
+    }
+
+    static func spellingVariants(for term: String) -> [String] {
+        switch term {
+        case "aadhaar", "aadhar", "adhar": return ["aadhaar", "aadhar", "adhar"]
+        case "license", "licence": return ["license", "licence"]
+        case "cheque", "check": return ["cheque", "check"]
+        case "color", "colour": return ["color", "colour"]
+        case "cancelled", "canceled": return ["cancelled", "canceled"]
+        default: return [term]
         }
     }
 
