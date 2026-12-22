@@ -65,6 +65,8 @@ final class CompanionServer: @unchecked Sendable {
                 if let indexer = self?.unifiedSearch.entityIndexer {
                     Task.detached(priority: .utility) {
                         _ = indexer.backfillMissing(limit: 25_000)
+                        _ = indexer.backfillFromChunks(limit: 4_000)
+                        _ = indexer.refreshICloudCache(limit: 25_000)
                     }
                 }
             case .failed(let error):

@@ -190,8 +190,18 @@ public enum SemanticConcepts {
             }
         }
 
-        // Dates inside filename (e.g. _032026, 2026-03, January2026)
-        if let ym = extractYearMonth(from: fileName) {
+        // Structured Indian/global document identifiers inside OCR/PDF text
+        if let gstinRange = combined.range(of: #"\b[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}\b"#, options: .regularExpression) {
+            entities.insert(ExtractedEntity(type: "gstin", value: String(combined[gstinRange]).lowercased()))
+            entities.insert(ExtractedEntity(type: "concept", value: "tax"))
+        }
+        if let ifscRange = combined.range(of: #"\b[A-Z]{4}0[A-Z0-9]{6}\b"#, options: .regularExpression) {
+            entities.insert(ExtractedEntity(type: "ifsc", value: String(combined[ifscRange]).lowercased()))
+            entities.insert(ExtractedEntity(type: "concept", value: "bank"))
+        }
+
+        // Dates inside filename or OCR text (e.g. _032026, 2026-03, January2026)
+        if let ym = extractYearMonth(from: fileName) ?? extractYearMonth(from: String(textSnippet.prefix(400))) {
             entities.insert(ExtractedEntity(type: "month", value: ym))
             entities.insert(ExtractedEntity(type: "year", value: String(ym.prefix(4))))
         } else if modifiedAt > 0 {
@@ -345,5 +355,112 @@ public struct EntityIndexer: Sendable {
             }
             return map
         }) ?? [:]
+    }
+
+    /// One batched read of precomputed `category` + `entity_value`s for candidate IDs.
+    /// Avoids re-running regexes/tokenizers on every search query.
+    public func fetchEntities(forFileIDs ids: [String]) -> [String: (category: String, entities: [String])] {
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [:] }
+        let placeholders = unique.map { _ in "?" }.joined(separator: ",")
+        return (try? database.queue.read { db in
+            var map: [String: (String, [String])] = [:]
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT file_id, category, entity_value
+                FROM file_entities
+                WHERE file_id IN (\(placeholders))
+                """, arguments: StatementArguments(unique))
+            for row in rows {
+                let fid: String = row["file_id"]
+                let cat: String = row["category"]
+                let val: String = row["entity_value"]
+                var entry = map[fid] ?? (cat, [])
+                entry.1.append(val)
+                map[fid] = entry
+            }
+            return map
+        }) ?? [:]
+    }
+
+    /// Enriches `file_entities` using extracted OCR/PDF text chunks so camera photos
+    /// like `IMG_4821.JPG` or `scan_0042.pdf` become searchable by concept, vendor, GSTIN, IFSC, and date.
+    @discardableResult
+    public func backfillFromChunks(limit: Int = 4_000) -> Int {
+        struct ChunkMetaRow: Sendable {
+            let id: String
+            let fileName: String
+            let path: String
+            let ext: String
+            let modifiedAt: Double
+            let text: String
+        }
+        let rows: [ChunkMetaRow] = (try? database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT f.id, f.file_name, f.current_path, COALESCE(f.file_extension, '') AS ext,
+                       f.modified_at, c.text_content
+                FROM files f
+                JOIN chunks c ON c.file_id = f.id AND c.chunk_index = 0
+                WHERE f.is_deleted = 0
+                ORDER BY f.modified_at DESC
+                LIMIT ?
+                """, arguments: [limit]).map { row in
+                ChunkMetaRow(
+                    id: row["id"],
+                    fileName: row["file_name"],
+                    path: row["current_path"],
+                    ext: (row["ext"] as String).lowercased(),
+                    modifiedAt: row["modified_at"],
+                    text: row["text_content"]
+                )
+            }
+        }) ?? []
+        guard !rows.isEmpty else { return 0 }
+
+        let now = Date().timeIntervalSince1970
+        try? database.write { db in
+            for row in rows {
+                let extracted = SemanticConcepts.extractEntities(
+                    fileName: row.fileName,
+                    path: row.path,
+                    ext: row.ext,
+                    textSnippet: String(row.text.prefix(1200)),
+                    modifiedAt: row.modifiedAt
+                )
+                for entity in extracted.entities {
+                    try db.execute(sql: """
+                        INSERT OR IGNORE INTO file_entities (file_id, category, entity_type, entity_value, created_at)
+                        VALUES (?, ?, ?, ?, ?)
+                        """, arguments: [row.id, extracted.category.rawValue, entity.type, entity.value, now])
+                }
+            }
+        }
+        return rows.count
+    }
+
+    /// Updates cached `files.is_icloud_offloaded` column in background so searches never
+    /// issue synchronous per-hit filesystem/ubiquity `stat` calls.
+    @discardableResult
+    public func refreshICloudCache(limit: Int = 25_000) -> Int {
+        let rows: [(id: String, path: String)] = (try? database.queue.read { db in
+            try Row.fetchAll(db, sql: """
+                SELECT id, current_path FROM files WHERE is_deleted = 0 LIMIT ?
+                """, arguments: [limit]).map { row in
+                (row["id"], row["current_path"])
+            }
+        }) ?? []
+        guard !rows.isEmpty else { return 0 }
+
+        var updates: [(String, Int)] = []
+        updates.reserveCapacity(rows.count)
+        for row in rows {
+            let flag = UnifiedSearch.isICloudOffloaded(path: row.path) ? 1 : 0
+            updates.append((row.id, flag))
+        }
+        try? database.write { db in
+            for (id, flag) in updates {
+                try db.execute(sql: "UPDATE files SET is_icloud_offloaded = ? WHERE id = ?", arguments: [flag, id])
+            }
+        }
+        return updates.count
     }
 }

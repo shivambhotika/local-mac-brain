@@ -83,6 +83,7 @@ public struct UnifiedSearch: Sendable {
             let ext: String
             let byteSize: Int64
             let modifiedAt: Double
+            let isICloudOffloaded: Bool
             let snippet: String
             let pageNumber: Int?
             let lineStart: Int?
@@ -91,7 +92,7 @@ public struct UnifiedSearch: Sendable {
             let baseScore: Int
             let category: String
             let matchedConcepts: [String]
-            let entities: [ExtractedEntity]
+            let entityValues: Set<String>
         }
         var rawCandidates: [RawCandidate] = []
 
@@ -104,17 +105,16 @@ public struct UnifiedSearch: Sendable {
             extraNameHits = []
         }
         let allNameHits = nameHits + extraNameHits
-        let nameMeta = await fetchFileMeta(ids: allNameHits.map(\.id))
+        let nameIDs = allNameHits.map(\.id)
+        let nameMeta = await fetchFileMeta(ids: nameIDs)
+        let nameEntities = entityIndexer.fetchEntities(forFileIDs: nameIDs)
         for hit in allNameHits where seenFileIDs.insert(hit.id).inserted {
             let ext = (hit.fileName as NSString).pathExtension.lowercased()
             guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: effectiveFilter) else { continue }
-            let meta = nameMeta[hit.id] ?? (hit.byteSize, 0)
-            let extracted = SemanticConcepts.extractEntities(
-                fileName: hit.fileName,
-                path: hit.path,
-                ext: ext,
-                modifiedAt: meta.modifiedAt
-            )
+            let meta = nameMeta[hit.id] ?? (hit.byteSize, 0, false)
+            let precomputed = nameEntities[hit.id]
+            let category = precomputed?.category ?? SemanticConcepts.classify(fileName: hit.fileName, path: hit.path, ext: ext).rawValue
+            let entitySet = Set(precomputed?.entities ?? [])
             let base = Self.score(
                 fileName: hit.fileName,
                 path: hit.path,
@@ -131,15 +131,16 @@ public struct UnifiedSearch: Sendable {
                 ext: ext,
                 byteSize: meta.byteSize,
                 modifiedAt: meta.modifiedAt,
+                isICloudOffloaded: meta.isICloudOffloaded,
                 snippet: "",
                 pageNumber: nil,
                 lineStart: nil,
                 mediaTimestampMs: nil,
                 matchKind: "name",
                 baseScore: base,
-                category: extracted.category.rawValue,
+                category: category,
                 matchedConcepts: rewritten.matchedConcepts,
-                entities: extracted.entities
+                entityValues: entitySet
             ))
         }
 
@@ -156,12 +157,8 @@ public struct UnifiedSearch: Sendable {
             for row in metaRows where seenFileIDs.insert(row.id).inserted {
                 guard Self.matchesKind(ext: row.ext, fileName: row.fileName, filter: effectiveFilter) else { continue }
                 let matchInfo = entityMatches[row.id]
-                let extracted = SemanticConcepts.extractEntities(
-                    fileName: row.fileName,
-                    path: row.path,
-                    ext: row.ext,
-                    modifiedAt: row.modifiedAt
-                )
+                let category = matchInfo?.category ?? SemanticConcepts.classify(fileName: row.fileName, path: row.path, ext: row.ext).rawValue
+                let entitySet = Set(matchInfo?.matchedEntities ?? [])
                 let base = Self.score(
                     fileName: row.fileName,
                     path: row.path,
@@ -178,15 +175,16 @@ public struct UnifiedSearch: Sendable {
                     ext: row.ext,
                     byteSize: row.byteSize,
                     modifiedAt: row.modifiedAt,
+                    isICloudOffloaded: row.isICloudOffloaded,
                     snippet: "",
                     pageNumber: nil,
                     lineStart: nil,
                     mediaTimestampMs: nil,
                     matchKind: "concept",
                     baseScore: base,
-                    category: matchInfo?.category ?? extracted.category.rawValue,
+                    category: category,
                     matchedConcepts: matchInfo?.matchedEntities ?? rewritten.matchedConcepts,
-                    entities: extracted.entities
+                    entityValues: entitySet
                 ))
             }
         }
@@ -195,10 +193,11 @@ public struct UnifiedSearch: Sendable {
         let contentHits = (try? await hybridSearch.search(query: trimmed, limit: limit * 3, includeVectorLeg: false).results) ?? []
         let contentIDs = contentHits.map(\.fileID).filter { !seenFileIDs.contains($0) }
         let contentMeta = await fetchFileMeta(ids: contentIDs)
+        let contentEntities = entityIndexer.fetchEntities(forFileIDs: contentIDs)
         for hit in contentHits where seenFileIDs.insert(hit.fileID).inserted {
             let ext = (hit.fileName as NSString).pathExtension.lowercased()
             guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: effectiveFilter) else { continue }
-            let meta = contentMeta[hit.fileID] ?? (0, 0)
+            let meta = contentMeta[hit.fileID] ?? (0, 0, false)
             let cleanSnippet = hit.snippet
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -210,13 +209,9 @@ public struct UnifiedSearch: Sendable {
                 }
                 if !hasCoreMatch { continue }
             }
-            let extracted = SemanticConcepts.extractEntities(
-                fileName: hit.fileName,
-                path: hit.path,
-                ext: ext,
-                textSnippet: cleanSnippet,
-                modifiedAt: meta.modifiedAt
-            )
+            let precomputed = contentEntities[hit.fileID]
+            let category = precomputed?.category ?? SemanticConcepts.classify(fileName: hit.fileName, path: hit.path, ext: ext, textSnippet: cleanSnippet).rawValue
+            let entitySet = Set(precomputed?.entities ?? [])
             let base = Self.score(
                 fileName: hit.fileName,
                 path: hit.path,
@@ -234,15 +229,16 @@ public struct UnifiedSearch: Sendable {
                 ext: ext,
                 byteSize: meta.byteSize,
                 modifiedAt: meta.modifiedAt,
+                isICloudOffloaded: meta.isICloudOffloaded,
                 snippet: cleanSnippet.count >= 12 ? String(cleanSnippet.prefix(180)) : "",
                 pageNumber: hit.pageNumber,
                 lineStart: hit.lineStart,
                 mediaTimestampMs: hit.mediaTimestampMs,
                 matchKind: "content",
                 baseScore: base,
-                category: extracted.category.rawValue,
+                category: category,
                 matchedConcepts: rewritten.matchedConcepts,
-                entities: extracted.entities
+                entityValues: entitySet
             ))
         }
 
@@ -257,7 +253,7 @@ public struct UnifiedSearch: Sendable {
                     path: c.path,
                     ext: c.ext,
                     category: DocumentCategory(rawValue: c.category) ?? .other,
-                    entities: c.entities,
+                    entities: c.entityValues.map { ExtractedEntity(type: "concept", value: $0) },
                     modifiedAt: c.modifiedAt
                 )
                 return (fileID: c.fileID, contextualText: header + (c.snippet.isEmpty ? "" : " " + c.snippet))
@@ -277,10 +273,9 @@ public struct UnifiedSearch: Sendable {
         )
 
         let hits: [Hit] = rawCandidates.map { c in
-            let entityValues = Set(c.entities.map(\.value))
-            let entityHits = rewritten.expandedTerms.filter { entityValues.contains($0) }.count
+            let entityHits = rewritten.expandedTerms.filter { c.entityValues.contains($0) }.count
             let categoryMatched = rewritten.categoryHint != nil && c.category == rewritten.categoryHint
-            let monthMatched = rewritten.monthFilter != nil && entityValues.contains(rewritten.monthFilter!)
+            let monthMatched = rewritten.monthFilter != nil && c.entityValues.contains(rewritten.monthFilter!)
             let finalScore = TwoStageReranker.fuse(.init(
                 baseScore: c.baseScore,
                 entityMatchCount: entityHits,
@@ -303,7 +298,7 @@ public struct UnifiedSearch: Sendable {
                 mediaTimestampMs: c.mediaTimestampMs,
                 matchKind: c.matchKind,
                 score: finalScore,
-                isICloudOffloaded: Self.isICloudOffloaded(path: c.path),
+                isICloudOffloaded: c.isICloudOffloaded,
                 category: c.category,
                 matchedConcepts: c.matchedConcepts
             )
@@ -431,20 +426,21 @@ public struct UnifiedSearch: Sendable {
         return status == .notDownloaded
     }
 
-    private func fetchFileMeta(ids: [String]) async -> [String: (byteSize: Int64, modifiedAt: Double)] {
+    private func fetchFileMeta(ids: [String]) async -> [String: (byteSize: Int64, modifiedAt: Double, isICloudOffloaded: Bool)] {
         let unique = Array(Set(ids))
         guard !unique.isEmpty else { return [:] }
         return (try? await database.queue.read { db in
-            var map: [String: (Int64, Double)] = [:]
+            var map: [String: (Int64, Double, Bool)] = [:]
             let placeholders = unique.map { _ in "?" }.joined(separator: ",")
             let rows = try Row.fetchAll(
                 db,
-                sql: "SELECT id, byte_size, modified_at FROM files WHERE id IN (\(placeholders))",
+                sql: "SELECT id, byte_size, modified_at, is_icloud_offloaded FROM files WHERE id IN (\(placeholders))",
                 arguments: StatementArguments(unique)
             )
             for row in rows {
                 if let id = row["id"] as String? {
-                    map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
+                    let offloaded = ((row["is_icloud_offloaded"] as Int64?) ?? 0) != 0
+                    map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0, offloaded)
                 }
             }
             return map
@@ -458,6 +454,7 @@ public struct UnifiedSearch: Sendable {
         let ext: String
         let byteSize: Int64
         let modifiedAt: Double
+        let isICloudOffloaded: Bool
     }
 
     private func fetchFullFileRows(ids: [String]) async -> [FullFileRow] {
@@ -466,7 +463,7 @@ public struct UnifiedSearch: Sendable {
         return (try? await database.queue.read { db in
             let placeholders = unique.map { _ in "?" }.joined(separator: ",")
             let fetched = try Row.fetchAll(db, sql: """
-                SELECT id, file_name, current_path, COALESCE(file_extension, '') AS ext, byte_size, modified_at
+                SELECT id, file_name, current_path, COALESCE(file_extension, '') AS ext, byte_size, modified_at, is_icloud_offloaded
                 FROM files WHERE is_deleted = 0 AND id IN (\(placeholders))
                 """, arguments: StatementArguments(unique))
             return fetched.map { row in
@@ -476,7 +473,8 @@ public struct UnifiedSearch: Sendable {
                     path: row["current_path"],
                     ext: (row["ext"] as String).lowercased(),
                     byteSize: (row["byte_size"] as Int64?) ?? 0,
-                    modifiedAt: (row["modified_at"] as Double?) ?? 0
+                    modifiedAt: (row["modified_at"] as Double?) ?? 0,
+                    isICloudOffloaded: ((row["is_icloud_offloaded"] as Int64?) ?? 0) != 0
                 )
             }
         }) ?? []

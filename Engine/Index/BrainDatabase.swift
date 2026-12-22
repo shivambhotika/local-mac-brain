@@ -20,8 +20,12 @@ public final class BrainDatabase: @unchecked Sendable {
         configuration.label = "LocalMacBrain"
         configuration.journalMode = .wal
         configuration.foreignKeysEnabled = true
+        configuration.busyMode = .timeout(10.0)
         configuration.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA auto_vacuum = INCREMENTAL")
+            let current = (try? Int.fetchOne(db, sql: "PRAGMA auto_vacuum")) ?? 0
+            if current != 2 {
+                try? db.execute(sql: "PRAGMA auto_vacuum = INCREMENTAL")
+            }
         }
 
         queue = try DatabaseQueue(path: path, configuration: configuration)
@@ -132,6 +136,11 @@ public final class BrainDatabase: @unchecked Sendable {
                 CREATE INDEX IF NOT EXISTS idx_interaction_file ON interaction_events(file_id);
                 CREATE INDEX IF NOT EXISTS idx_interaction_query ON interaction_events(query_norm);
                 """)
+        }
+        migrator.registerMigration("schema-v6-icloud-cache") { db in
+            // Cache iCloud dataless state in SQLite so search never stalls on per-hit
+            // APFS/ubiquity resourceValues() stat calls.
+            try db.execute(sql: "ALTER TABLE files ADD COLUMN is_icloud_offloaded INTEGER NOT NULL DEFAULT 0;")
         }
         try migrator.migrate(queue)
     }

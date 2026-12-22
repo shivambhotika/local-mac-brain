@@ -145,10 +145,12 @@ public final class DowseAppState: ObservableObject {
         if !accessibleRoots.isEmpty {
             scanRoots(accessibleRoots)
         }
-        // Backfill structured document categories & entities asynchronously (zero cloud / zero bytes downloaded).
+        // Backfill structured document categories, OCR/PDF entities, and iCloud cache asynchronously.
         let indexer = self.unifiedSearch.entityIndexer
         Task.detached(priority: .utility) {
             _ = indexer.backfillMissing(limit: 25_000)
+            _ = indexer.backfillFromChunks(limit: 4_000)
+            _ = indexer.refreshICloudCache(limit: 25_000)
         }
     }
 

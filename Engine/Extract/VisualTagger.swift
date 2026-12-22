@@ -117,4 +117,40 @@ public enum VisualTagger {
         default: return "pink"
         }
     }
+
+    /// Computes an on-device Apple Silicon `VNFeaturePrintObservation` for visual
+    /// similarity & near-duplicate clustering (cropped copies, WhatsApp forwards, screenshots).
+    public static func featurePrint(for imageURL: URL) -> VNFeaturePrintObservation? {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: 512,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+              let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) else {
+            return nil
+        }
+        let request = VNGenerateImageFeaturePrintRequest()
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        do {
+            try handler.perform([request])
+            return request.results?.first as? VNFeaturePrintObservation
+        } catch {
+            return nil
+        }
+    }
+
+    /// Lower distance = more visually similar (typically `< 12.0` indicates near-duplicates).
+    public static func visualDistance(between a: URL, and b: URL) -> Float? {
+        guard let fpA = featurePrint(for: a), let fpB = featurePrint(for: b) else {
+            return nil
+        }
+        var distance: Float = 0
+        do {
+            try fpA.computeDistance(&distance, to: fpB)
+            return distance
+        } catch {
+            return nil
+        }
+    }
 }
