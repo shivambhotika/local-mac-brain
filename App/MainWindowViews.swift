@@ -21,6 +21,7 @@ struct LiveCleanupView: View {
         guard let findings else {
             return [
                 CleanupTile(id: "duplicates", title: "Duplicates", detail: isScanning ? "Scanning…" : "—"),
+                CleanupTile(id: "near", title: "Near-duplicates", detail: isScanning ? "Scanning…" : "—"),
                 CleanupTile(id: "installers", title: "Old installers", detail: isScanning ? "Scanning…" : "—"),
                 CleanupTile(id: "screenshots", title: "Old screenshots", detail: isScanning ? "Scanning…" : "—")
             ]
@@ -30,6 +31,7 @@ struct LiveCleanupView: View {
         let shotBytes = findings.oldScreenshots.reduce(Int64(0)) { $0 + $1.byteSize }
         return [
             CleanupTile(id: "duplicates", title: "Duplicates", detail: "\(findings.duplicateGroups.count) · \(Self.formatBytes(dupBytes))"),
+            CleanupTile(id: "near", title: "Near-duplicates", detail: "\(findings.nearDuplicates.count) suggestions"),
             CleanupTile(id: "installers", title: "Old installers", detail: "\(findings.redundantInstallers.count) · \(Self.formatBytes(instBytes))"),
             CleanupTile(id: "screenshots", title: "Old screenshots", detail: "\(findings.oldScreenshots.count) · \(Self.formatBytes(shotBytes))")
         ]
@@ -44,6 +46,11 @@ struct LiveCleanupView: View {
                 return group.files.dropFirst().map { file in
                     (file, "Keeps \(keeper)")
                 }
+            }
+        case "near":
+            return findings.nearDuplicates.map { pair in
+                let pct = Int((pair.similarity * 100).rounded())
+                return (pair.second, "Suggestion · \(pct)% similar to \(pair.first.fileName)")
             }
         case "installers":
             return findings.redundantInstallers.map { ($0, "Installed in /Applications") }
@@ -550,22 +557,11 @@ struct InboxView: View {
 
 // MARK: - Deterministic Rules View
 
-struct LocalRule: Codable, Identifiable, Equatable {
-    var id = UUID().uuidString
-    var name: String
-    var fileExtension: String
-    var nameContains: String
-    var destinationPath: String
-    var enabled: Bool = true
-}
-
 struct RulesView: View {
     @ObservedObject var state: DowseAppState
-    @State private var rules: [LocalRule] = []
-    @State private var newName = ""
-    @State private var newExt = "pdf"
-    @State private var newContains = ""
-    @State private var newDest = (NSHomeDirectory() as NSString).appendingPathComponent("Documents")
+    @State private var rules: [CompiledRule] = []
+    @State private var naturalInput = ""
+    @State private var draftRule: CompiledRule?
     @State private var previewMatches: [URL] = []
     @State private var activeRuleName: String?
     @State private var statusText: String?
@@ -575,43 +571,49 @@ struct RulesView: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text("Rules")
                     .font(DesignSystem.windowTitleFont)
-                Text("Deterministic local rules with dry-run previews and full Action Ledger undo.")
+                Text("Write a rule in plain English, review the compiled chips, dry-run, and undo anytime.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
 
-            // Add rule form
+            // Plain-English compiler input
             HStack(spacing: 8) {
-                TextField("Rule name", text: $newName)
+                TextField("e.g. Move PDFs containing invoice from Downloads to Documents/Invoices", text: $naturalInput)
                     .textFieldStyle(.roundedBorder)
-                TextField("Ext (e.g. pdf)", text: $newExt)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 90)
-                TextField("Name contains", text: $newContains)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 140)
-                Button("Dest…") {
-                    let panel = NSOpenPanel()
-                    panel.canChooseFiles = false
-                    panel.canChooseDirectories = true
-                    panel.canCreateDirectories = true
-                    if panel.runModal() == .OK, let url = panel.url {
-                        newDest = url.path
+                    .onSubmit(compileDraft)
+                Button("Compile Rule", action: compileDraft)
+                    .buttonStyle(.borderedProminent)
+            }
+
+            // Editable chip preview
+            if let draft = draftRule {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if let ext = draft.fileExtension {
+                            chip("Kind: .\(ext.uppercased())")
+                        }
+                        if let contains = draft.nameOrTextContains {
+                            chip("Contains: “\(contains)”")
+                        }
+                        if let src = draft.sourceFolderContains {
+                            chip("From: \(src.capitalized)")
+                        }
+                        chip("To: \(draft.destinationPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
+                        Spacer()
+                        Button("Clear") { draftRule = nil }
+                        Button("Save Rule") {
+                            rules.append(draft)
+                            saveRules()
+                            draftRule = nil
+                            naturalInput = ""
+                            statusText = "Saved rule “\(draft.name)”."
+                        }
+                        .buttonStyle(.borderedProminent)
                     }
                 }
-                Button("Add Rule") {
-                    let rule = LocalRule(
-                        name: newName.isEmpty ? "Move .\(newExt)" : newName,
-                        fileExtension: newExt.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ". ")),
-                        nameContains: newContains,
-                        destinationPath: newDest
-                    )
-                    rules.append(rule)
-                    saveRules()
-                    newName = ""
-                    newContains = ""
-                }
-                .buttonStyle(.borderedProminent)
+                .padding(10)
+                .background(DesignSystem.ore.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
             if let statusText {
@@ -621,7 +623,7 @@ struct RulesView: View {
             }
 
             if rules.isEmpty {
-                Text("No rules yet. Create a rule above to tidy matching files safely.")
+                Text("No rules yet. Type a plain-English rule above to get started.")
                     .font(.system(size: 13))
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 20)
@@ -632,14 +634,12 @@ struct RulesView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(rule.name)
                                     .font(.system(size: 13, weight: .semibold))
-                                Text(".\(rule.fileExtension)\(rule.nameContains.isEmpty ? "" : " containing “\(rule.nameContains)”") → \(rule.destinationPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
+                                Text("\(rule.fileExtension.map { ".\($0)" } ?? "Any")\(rule.nameOrTextContains.map { " containing “\($0)”" } ?? "") → \(rule.destinationPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
                                     .font(DesignSystem.monoFont)
                                     .foregroundStyle(.secondary)
                             }
                             Spacer()
-                            Button("Dry Run") {
-                                runPreview(rule)
-                            }
+                            Button("Dry Run") { runPreview(rule) }
                             Button("Delete") {
                                 rules.removeAll { $0.id == rule.id }
                                 saveRules()
@@ -680,10 +680,31 @@ struct RulesView: View {
         .onAppear(perform: loadRules)
     }
 
+    private func chip(_ label: String) -> some View {
+        Text(label)
+            .font(DesignSystem.monoFont)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(Color.primary.opacity(0.06))
+            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    }
+
+    private func compileDraft() {
+        let input = naturalInput
+        Task {
+            if let compiled = await RuleCompiler().compile(input) {
+                draftRule = compiled
+                statusText = nil
+            } else {
+                statusText = "Couldn't parse that rule yet — try: “Move PDFs containing invoice from Downloads to Documents/Invoices”."
+            }
+        }
+    }
+
     private func loadRules() {
         guard let json = try? state.database.setting(forKey: "savedRulesJSON"),
               let data = json.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([LocalRule].self, from: data) else {
+              let decoded = try? JSONDecoder().decode([CompiledRule].self, from: data) else {
             return
         }
         rules = decoded
@@ -696,7 +717,7 @@ struct RulesView: View {
         }
     }
 
-    private func runPreview(_ rule: LocalRule) {
+    private func runPreview(_ rule: CompiledRule) {
         let matches: [URL] = (try? state.database.queue.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT current_path, file_name, file_extension FROM files WHERE is_deleted = 0
@@ -705,8 +726,13 @@ struct RulesView: View {
                 let ext = ((row["file_extension"] as String?) ?? "").lowercased()
                 let name = ((row["file_name"] as String?) ?? "").lowercased()
                 let path: String = row["current_path"]
-                guard ext == rule.fileExtension else { return nil }
-                if !rule.nameContains.isEmpty && !name.contains(rule.nameContains.lowercased()) {
+                if let expectedExt = rule.fileExtension, ext != expectedExt.lowercased() {
+                    return nil
+                }
+                if let src = rule.sourceFolderContains, !path.lowercased().contains(src.lowercased()) {
+                    return nil
+                }
+                if let contains = rule.nameOrTextContains, !name.contains(contains.lowercased()) {
                     return nil
                 }
                 if path.hasPrefix(rule.destinationPath) { return nil }
@@ -718,8 +744,9 @@ struct RulesView: View {
         statusText = matches.isEmpty ? "No matching files found for “\(rule.name)”." : nil
     }
 
-    private func executeRule(_ rule: LocalRule) {
+    private func executeRule(_ rule: CompiledRule) {
         let destURL = URL(fileURLWithPath: rule.destinationPath, isDirectory: true)
+        try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
         let plans = previewMatches.map {
             MovePlan(source: $0, destination: destURL.appendingPathComponent($0.lastPathComponent))
         }

@@ -21,6 +21,12 @@ struct DowseSettingsView: View {
             ShortcutsSettingsTab(onSelectHotkey: onSelectHotkey)
                 .tabItem { Label("Shortcuts", systemImage: "command") }
 
+            MCPSettingsTab(state: state)
+                .tabItem { Label("Agents", systemImage: "terminal") }
+
+            StorageSettingsTab(state: state)
+                .tabItem { Label("Storage", systemImage: "internaldrive") }
+
             SettingsNetworkView(
                 networkEnabled: Binding(
                     get: { state.networkEnabled },
@@ -108,6 +114,151 @@ private struct FoldersSettingsTab: View {
         }
         .padding(20)
         .background(DesignSystem.canvas)
+    }
+}
+
+private struct MCPSettingsTab: View {
+    @ObservedObject var state: DowseAppState
+    @State private var statusText: String?
+    @State private var auditEntries: [MCPAuditEntry] = []
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text("AI Agents (Local MCP)")
+                    .font(DesignSystem.windowTitleFont)
+                Text("Read-only stdio MCP server for Claude Code, Cursor, and Codex. Zero network; all file text is tagged as untrusted data.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(MCPInstaller.Client.allCases) { client in
+                    Button("Install in \(client.rawValue)") {
+                        do {
+                            let url = try MCPInstaller.install(for: client)
+                            statusText = "Installed into \(url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"))"
+                        } catch {
+                            statusText = "Failed: \(error.localizedDescription)"
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                Button("Copy JSON") {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(MCPInstaller.configSnippetJSON(), forType: .string)
+                    statusText = "Copied MCP JSON config."
+                }
+                Spacer()
+                Button("Refresh Log") { auditEntries = MCPAuditLog.recent(database: state.database) }
+            }
+
+            if let statusText {
+                Text(statusText)
+                    .font(.system(size: 12))
+                    .foregroundStyle(statusText.hasPrefix("Failed") ? .red : .green)
+            }
+
+            Text("Recent agent calls")
+                .font(DesignSystem.sectionLabelFont)
+                .foregroundStyle(.tertiary)
+
+            if auditEntries.isEmpty {
+                Text("No MCP tool calls logged yet.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 12)
+            } else {
+                List(auditEntries) { entry in
+                    HStack(spacing: 10) {
+                        Text(entry.tool)
+                            .font(DesignSystem.monoFont)
+                            .foregroundStyle(DesignSystem.accentText)
+                            .frame(width: 96, alignment: .leading)
+                        Text(entry.summary)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                        Spacer()
+                        Text(DowseApp.timeFormatter.string(from: Date(timeIntervalSince1970: entry.timestamp)))
+                            .font(DesignSystem.monoFont)
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .listStyle(.inset)
+            }
+            Spacer()
+        }
+        .padding(20)
+        .background(DesignSystem.canvas)
+        .onAppear { auditEntries = MCPAuditLog.recent(database: state.database) }
+    }
+}
+
+private struct StorageSettingsTab: View {
+    @ObservedObject var state: DowseAppState
+    @State private var report: StorageUsageReport?
+    @State private var lastResult: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Storage & Maintenance")
+                        .font(DesignSystem.windowTitleFont)
+                    Text("Caps thumbnails at 500 MB, expires undo snapshots after 14 days, and vacuums SQLite safely.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Optimize & Clean Cache") {
+                    let result = state.storageMaintenance.runMaintenance()
+                    let freed = ByteCountFormatter.string(fromByteCount: result.bytesReclaimed, countStyle: .file)
+                    lastResult = "Removed \(result.expiredSnapshotsRemoved) old snapshot(s), \(result.evictedThumbnailsRemoved) thumbnail(s) · Freed \(freed)."
+                    report = state.storageMaintenance.usageReport()
+                }
+                .buttonStyle(.borderedProminent)
+            }
+
+            if let report {
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        row("Search Index (SQLite)", report.indexBytes)
+                        Divider()
+                        row("Write-Ahead Log (WAL)", report.walBytes)
+                        Divider()
+                        row("Undo Snapshots (APFS clones)", report.snapshotBytes)
+                        Divider()
+                        row("Thumbnail Cache (cap 500 MB)", report.thumbnailBytes)
+                        Divider()
+                        row("Optional Models", report.modelBytes)
+                        Divider()
+                        row("Total", report.totalBytes, bold: true)
+                    }
+                    .padding(8)
+                }
+            }
+
+            if let lastResult {
+                Label(lastResult, systemImage: "checkmark.circle.fill")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.green)
+            }
+            Spacer()
+        }
+        .padding(20)
+        .background(DesignSystem.canvas)
+        .onAppear { report = state.storageMaintenance.usageReport() }
+    }
+
+    private func row(_ label: String, _ bytes: Int64, bold: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 13, weight: bold ? .semibold : .regular))
+            Spacer()
+            Text(ByteCountFormatter.string(fromByteCount: max(0, bytes), countStyle: .file))
+                .font(DesignSystem.monoFont)
+                .foregroundStyle(bold ? .primary : .secondary)
+        }
     }
 }
 

@@ -147,6 +147,7 @@ struct DowseMCPMain {
             let query = query ?? ""
             let limit = min(max(limit ?? 10, 1), 30)
             guard !query.isEmpty else { return "Error: query is required." }
+            MCPAuditLog.record(database: database, tool: "search", summary: query)
             let hits = (try? await hybrid.search(query: query, limit: limit).results) ?? []
             if hits.isEmpty { return "No matching files found." }
             let formatted = hits.enumerated().map { idx, hit in
@@ -164,6 +165,7 @@ struct DowseMCPMain {
         case "ask":
             let question = question ?? ""
             guard !question.isEmpty else { return "Error: question is required." }
+            MCPAuditLog.record(database: database, tool: "ask", summary: question)
             let response = try? await askEngine.ask(question: question) { q in
                 let hits = (try? await hybrid.search(query: q, limit: 8).results) ?? []
                 return hits.map { hit in
@@ -198,6 +200,7 @@ struct DowseMCPMain {
             guard targetPath != nil || targetID != nil else {
                 return "Error: provide either path or file_id."
             }
+            MCPAuditLog.record(database: database, tool: "get_file_text", summary: targetPath ?? targetID ?? "")
             let text: String? = try? await database.queue.read { db in
                 let sql: String
                 let arg: String
@@ -230,6 +233,7 @@ struct DowseMCPMain {
 
         case "list_recent":
             let limit = min(max(limit ?? 20, 1), 50)
+            MCPAuditLog.record(database: database, tool: "list_recent", summary: "limit=\(limit)")
             let lines: [String] = (try? await database.queue.read { db in
                 let rows = try Row.fetchAll(db, sql: """
                     SELECT id, file_name, current_path, byte_size, modified_at

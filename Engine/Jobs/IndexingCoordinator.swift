@@ -80,6 +80,11 @@ public final class IndexingCoordinator: @unchecked Sendable {
                 if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                     continue
                 }
+                // Never trigger surprise iCloud Drive downloads for dataless placeholders.
+                if let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
+                   status == .notDownloaded {
+                    continue
+                }
                 let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? now
                 _ = try jobQueue.enqueueUnique(
                     type: .indexFile,

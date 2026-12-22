@@ -2,6 +2,7 @@ import SwiftUI
 import AppKit
 import PDFKit
 import QuickLookUI
+import AVKit
 import DesignSystem
 
 /// Maps file extensions to clean native SF Symbols and semantic icon tints.
@@ -86,6 +87,9 @@ public struct SplitPreviewView: View {
 
     private var url: URL { URL(fileURLWithPath: path) }
     private var isPDF: Bool { url.pathExtension.lowercased() == "pdf" }
+    private var isMedia: Bool {
+        ["mp4", "mov", "m4v", "mp3", "m4a", "wav", "aac"].contains(url.pathExtension.lowercased())
+    }
     private var locationBadge: String? {
         FileKindVisuals.locationBadge(page: pageNumber, lineStart: lineStart, mediaTimestampMs: mediaTimestampMs)
     }
@@ -130,6 +134,8 @@ public struct SplitPreviewView: View {
                 if FileManager.default.fileExists(atPath: path) {
                     if isPDF {
                         PDFJumpPreview(url: url, pageNumber: pageNumber)
+                    } else if isMedia, mediaTimestampMs != nil {
+                        MediaJumpPreview(url: url, timestampMs: mediaTimestampMs ?? 0)
                     } else {
                         QuickLookNativePreview(url: url)
                     }
@@ -202,5 +208,31 @@ struct QuickLookNativePreview: NSViewRepresentable {
         if (view.previewItem as? URL) != url {
             view.previewItem = url as QLPreviewItem
         }
+    }
+}
+
+/// AVKit wrapper that seeks directly to a matched audio/video transcript timestamp.
+struct MediaJumpPreview: NSViewRepresentable {
+    let url: URL
+    let timestampMs: Int
+
+    func makeNSView(context: Context) -> AVPlayerView {
+        let view = AVPlayerView()
+        view.controlsStyle = .inline
+        let player = AVPlayer(url: url)
+        view.player = player
+        let target = CMTime(value: Int64(timestampMs), timescale: 1000)
+        player.seek(to: target)
+        return view
+    }
+
+    func updateNSView(_ view: AVPlayerView, context: Context) {
+        let currentAssetURL = (view.player?.currentItem?.asset as? AVURLAsset)?.url
+        if currentAssetURL != url {
+            let player = AVPlayer(url: url)
+            view.player = player
+        }
+        let target = CMTime(value: Int64(timestampMs), timescale: 1000)
+        view.player?.seek(to: target)
     }
 }

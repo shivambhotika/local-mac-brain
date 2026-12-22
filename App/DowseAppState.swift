@@ -49,6 +49,7 @@ public final class DowseAppState: ObservableObject {
     public let database: BrainDatabase
     public let ledger: ActionLedger
     public let bookmarkStore: FolderBookmarkStore
+    public let storageMaintenance: StorageMaintenance
     let searchEngine: SearchEngine
     let hybridSearch: HybridSearch
     let askEngine: AskEngine
@@ -74,10 +75,21 @@ public final class DowseAppState: ObservableObject {
             folder = support.appendingPathComponent("Dowse", isDirectory: true)
         }
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let database = try BrainDatabase(path: folder.appendingPathComponent("dowse.sqlite").path)
+        let databasePath = folder.appendingPathComponent("dowse.sqlite").path
+        let snapshotsURL = folder.appendingPathComponent("snapshots", isDirectory: true)
+        let thumbnailsURL = folder.appendingPathComponent("thumbnails", isDirectory: true)
+        let modelsURL = folder.appendingPathComponent("Models", isDirectory: true)
+        let database = try BrainDatabase(path: databasePath)
         self.database = database
-        self.ledger = ActionLedger(database: database, snapshotRoot: folder.appendingPathComponent("snapshots", isDirectory: true))
+        self.ledger = ActionLedger(database: database, snapshotRoot: snapshotsURL)
         self.bookmarkStore = FolderBookmarkStore(database: database)
+        self.storageMaintenance = StorageMaintenance(
+            database: database,
+            databasePath: databasePath,
+            snapshotRoot: snapshotsURL,
+            thumbnailRoot: thumbnailsURL,
+            modelRoot: modelsURL
+        )
         self.searchEngine = SearchEngine(database: database)
         let embeddings = AppleNaturalLanguageEmbeddingProvider()
         self.embeddings = embeddings

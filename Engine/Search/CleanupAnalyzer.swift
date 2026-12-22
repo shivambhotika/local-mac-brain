@@ -23,10 +23,31 @@ public struct CleanupAnalyzer: Sendable {
         public var modifiedAt: TimeInterval
     }
 
+    public struct NearDuplicatePair: Sendable, Equatable, Identifiable {
+        public var id: String { "\(first.id)-\(second.id)" }
+        public var first: CleanupFile
+        public var second: CleanupFile
+        public var similarity: Double
+    }
+
     public struct Findings: Sendable, Equatable {
         public var duplicateGroups: [DuplicateGroup]
         public var redundantInstallers: [CleanupFile]
         public var oldScreenshots: [CleanupFile]
+        /// Near-duplicate suggestions based on token Jaccard similarity. Always suggestions only.
+        public var nearDuplicates: [NearDuplicatePair]
+
+        public init(
+            duplicateGroups: [DuplicateGroup],
+            redundantInstallers: [CleanupFile],
+            oldScreenshots: [CleanupFile],
+            nearDuplicates: [NearDuplicatePair] = []
+        ) {
+            self.duplicateGroups = duplicateGroups
+            self.redundantInstallers = redundantInstallers
+            self.oldScreenshots = oldScreenshots
+            self.nearDuplicates = nearDuplicates
+        }
 
         public var totalReclaimableBytes: Int64 {
             duplicateGroups.reduce(0) { $0 + $1.reclaimableBytes }
@@ -35,7 +56,7 @@ public struct CleanupAnalyzer: Sendable {
         }
 
         public var isEmpty: Bool {
-            duplicateGroups.isEmpty && redundantInstallers.isEmpty && oldScreenshots.isEmpty
+            duplicateGroups.isEmpty && redundantInstallers.isEmpty && oldScreenshots.isEmpty && nearDuplicates.isEmpty
         }
     }
 
@@ -60,11 +81,71 @@ public struct CleanupAnalyzer: Sendable {
     }
 
     public func analyze() throws -> Findings {
-        try Findings(
-            duplicateGroups: duplicateGroups(),
+        let exact = try duplicateGroups()
+        let exactIDs = Set(exact.flatMap { $0.files.map(\.id) })
+        return try Findings(
+            duplicateGroups: exact,
             redundantInstallers: redundantInstallers(),
-            oldScreenshots: oldScreenshots()
+            oldScreenshots: oldScreenshots(),
+            nearDuplicates: nearDuplicatePairs(excludingIDs: exactIDs)
         )
+    }
+
+    /// Lightweight token-set Jaccard near-duplicate detector over indexed document chunks.
+    /// Bounded to the 120 most recent text-bearing files so analysis stays fast.
+    private func nearDuplicatePairs(excludingIDs: Set<String>, threshold: Double = 0.78) throws -> [NearDuplicatePair] {
+        struct Candidate {
+            var file: CleanupFile
+            var tokens: Set<String>
+        }
+        let candidates: [Candidate] = try database.queue.read { db in
+            let rows = try Row.fetchAll(db, sql: """
+                SELECT f.id, f.current_path, f.file_name, f.byte_size, f.modified_at,
+                       (SELECT text_content FROM chunks c WHERE c.file_id = f.id LIMIT 1) AS sample
+                FROM files f
+                WHERE f.is_deleted = 0
+                ORDER BY f.modified_at DESC
+                LIMIT 120
+                """)
+            return rows.compactMap { row in
+                let id: String = row["id"]
+                guard !excludingIDs.contains(id), let sample: String = row["sample"] else { return nil }
+                let words = Set(
+                    sample.lowercased()
+                        .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+                        .map(String.init)
+                        .filter { $0.count > 2 }
+                )
+                guard words.count >= 12 else { return nil }
+                return Candidate(
+                    file: CleanupFile(
+                        id: id,
+                        path: row["current_path"],
+                        fileName: row["file_name"],
+                        byteSize: row["byte_size"],
+                        modifiedAt: row["modified_at"]
+                    ),
+                    tokens: words
+                )
+            }
+        }
+        var pairs: [NearDuplicatePair] = []
+        guard candidates.count >= 2 else { return [] }
+        for i in 0..<(candidates.count - 1) {
+            for j in (i + 1)..<candidates.count {
+                let a = candidates[i]
+                let b = candidates[j]
+                let unionCount = a.tokens.union(b.tokens).count
+                guard unionCount > 0 else { continue }
+                let interCount = a.tokens.intersection(b.tokens).count
+                let score = Double(interCount) / Double(unionCount)
+                if score >= threshold {
+                    pairs.append(NearDuplicatePair(first: a.file, second: b.file, similarity: score))
+                    if pairs.count >= 25 { return pairs }
+                }
+            }
+        }
+        return pairs.sorted { $0.similarity > $1.similarity }
     }
 
     /// Exact duplicates: same SHA-256, two or more live copies. The keeper heuristic is
