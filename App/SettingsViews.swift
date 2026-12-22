@@ -1,5 +1,6 @@
 import SwiftUI
 import AppKit
+import CoreImage.CIFilterBuiltins
 import Engine
 import AppUI
 import DesignSystem
@@ -52,9 +53,6 @@ struct DowseSettingsView: View {
                 }
             }
             .tabItem { Label("Network", systemImage: "network") }
-
-            PhoneSettingsTab()
-                .tabItem { Label("Phone", systemImage: "iphone") }
         }
         .frame(minWidth: 720, minHeight: 460)
     }
@@ -365,6 +363,26 @@ private struct PhoneTailscaleSettingsTab: View {
                             .foregroundStyle(DesignSystem.accentText)
                             .textSelection(.enabled)
                     }
+                    if server.isRunning,
+                       let qrImage = Self.makeQRCode(from: "dowse://pair?url=\(server.serverURL)&code=\(server.pairingCode)") {
+                        Divider()
+                        HStack(spacing: 16) {
+                            Image(nsImage: qrImage)
+                                .interpolation(.none)
+                                .resizable()
+                                .frame(width: 112, height: 112)
+                                .padding(6)
+                                .background(Color.white)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text("Scan to pair iPhone or Android")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text("Points straight to \(server.serverURL) with your 6-digit code. Zero cloud.")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 .padding(8)
             }
@@ -380,6 +398,18 @@ private struct PhoneTailscaleSettingsTab: View {
         }
         .padding(20)
         .background(DesignSystem.canvas)
+    }
+
+    private static func makeQRCode(from string: String) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.setValue(Data(string.utf8), forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 6, y: 6))
+        let rep = NSCIImageRep(ciImage: scaled)
+        let image = NSImage(size: rep.size)
+        image.addRepresentation(rep)
+        return image
     }
 }
 

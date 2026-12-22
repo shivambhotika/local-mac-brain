@@ -145,7 +145,7 @@ final class CompanionServer: @unchecked Sendable {
             sendJSON(connection, object: [
                 "ok": true,
                 "service": "dowse-server",
-                "version": "1.2.0",
+                "version": "1.3.0",
                 "host": Host.current().localizedName ?? "Mac",
                 "files": fileCount,
                 "semanticBackend": unifiedSearch.embeddingProvider.activeBackendLabel,
@@ -343,6 +343,50 @@ final class CompanionServer: @unchecked Sendable {
             case .unanswerable:
                 sendJSON(connection, object: ["outcome": "unanswerable", "latencyMs": (latencyMs * 10).rounded() / 10])
             }
+
+        case ("GET", "/api/essentials"):
+            let proactive = ProactiveEngine(database: database)
+            let items = proactive.documentRadar(limit: 40)
+                .filter { ["id_proof", "credentials", "bank_doc", "travel"].contains($0.category) }
+                .map { item -> [String: Any] in
+                    let ext = (item.fileName as NSString).pathExtension.lowercased()
+                    let size = (try? FileManager.default.attributesOfItem(atPath: item.path)[.size] as? Int64) ?? 0
+                    return [
+                        "fileID": item.fileID,
+                        "fileName": item.fileName,
+                        "path": item.path,
+                        "ext": ext,
+                        "byteSize": size,
+                        "category": item.category,
+                        "printedDate": item.printedDate as Any,
+                        "isICloudOffloaded": item.isICloudOffloaded
+                    ]
+                }
+            sendJSON(connection, object: ["files": items])
+
+        case ("GET", "/api/proactive"):
+            let proactive = ProactiveEngine(database: database)
+            let triage = proactive.inboxTriageSuggestions(limit: 20).map { s -> [String: Any] in
+                [
+                    "fileID": s.fileID,
+                    "fileName": s.fileName,
+                    "currentPath": s.currentPath,
+                    "category": s.category,
+                    "suggestedFolder": s.suggestedFolder,
+                    "reason": s.reason
+                ]
+            }
+            let radar = proactive.documentRadar(limit: 25).map { r -> [String: Any] in
+                [
+                    "fileID": r.fileID,
+                    "fileName": r.fileName,
+                    "path": r.path,
+                    "category": r.category,
+                    "printedDate": r.printedDate as Any,
+                    "isICloudOffloaded": r.isICloudOffloaded
+                ]
+            }
+            sendJSON(connection, object: ["triage": triage, "radar": radar])
 
         case ("POST", "/api/event"):
             guard let jsonData = bodyString.data(using: .utf8),

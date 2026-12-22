@@ -62,6 +62,22 @@ struct SearchResponse: Codable {
     let results: [SearchHit]
 }
 
+struct EssentialFile: Codable, Identifiable {
+    var id: String { fileID }
+    let fileID: String
+    let fileName: String
+    let path: String?
+    let ext: String?
+    let byteSize: Int64?
+    let category: String?
+    let printedDate: String?
+    let isICloudOffloaded: Bool?
+}
+
+struct EssentialsResponse: Codable {
+    let files: [EssentialFile]
+}
+
 struct RecentResponse: Codable {
     let files: [RecentFile]
 }
@@ -163,6 +179,18 @@ final class DowseCompanionClient: ObservableObject {
         self.lastLatencyMs = decoded.latencyMs
         self.isConnected = true
         return decoded
+    }
+
+    func fetchEssentials() async throws -> [EssentialFile] {
+        guard let url = URL(string: "\(normalizedBaseURL())/api/essentials") else {
+            throw URLError(.badURL)
+        }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+        let (data, _) = try await URLSession.shared.data(for: request)
+        let decoded = try JSONDecoder().decode(EssentialsResponse.self, from: data)
+        self.isConnected = true
+        return decoded.files
     }
 
     func recent(kind: String = "all") async throws -> [RecentFile] {

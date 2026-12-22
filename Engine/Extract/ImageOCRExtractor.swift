@@ -21,6 +21,43 @@ public struct ImageOCRExtractor: FileExtractor {
 
     public init() {}
 
+    /// Normalized OCR bounding box (origin bottom-left, 0..1) for Live Text-style match highlighting.
+    public struct OCRHighlightBox: Sendable, Equatable {
+        public let text: String
+        public let x: Double
+        public let y: Double
+        public let width: Double
+        public let height: Double
+        public let confidence: Float
+    }
+
+    /// Returns normalized highlight boxes for all lines matching `query` (case-insensitive).
+    public static func extractBoxes(from imageURL: URL, matching query: String? = nil, minConfidence: Float = 0.25) -> [OCRHighlightBox] {
+        guard let source = CGImageSourceCreateWithURL(imageURL as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+              let observations = try? recognizeText(in: cgImage) else {
+            return []
+        }
+        let needle = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return observations.compactMap { obs in
+            guard let candidate = obs.topCandidates(1).first,
+                  candidate.confidence >= minConfidence else { return nil }
+            let text = candidate.string
+            if let needle, !needle.isEmpty, !text.lowercased().contains(needle) {
+                return nil
+            }
+            let b = obs.boundingBox
+            return OCRHighlightBox(
+                text: text,
+                x: Double(b.minX),
+                y: Double(b.minY),
+                width: Double(b.width),
+                height: Double(b.height),
+                confidence: candidate.confidence
+            )
+        }
+    }
+
     /// Shared reading-order OCR helper (also used by `PDFExtractor` for scanned pages).
     public static func recognizeText(in cgImage: CGImage) throws -> [VNRecognizedTextObservation] {
         let request = VNRecognizeTextRequest()

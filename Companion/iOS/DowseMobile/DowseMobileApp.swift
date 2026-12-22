@@ -100,15 +100,122 @@ struct PairingView: View {
 
 struct MainTabView: View {
     @ObservedObject var client: DowseCompanionClient
+    @StateObject private var vault = EssentialsVault()
 
     var body: some View {
         TabView {
             SearchTabView(client: client)
                 .tabItem { Label("Search", systemImage: "magnifyingglass") }
+            VaultTabView(client: client, vault: vault)
+                .tabItem { Label("Vault", systemImage: "lock.shield") }
             AskTabView(client: client)
                 .tabItem { Label("Ask", systemImage: "sparkles") }
             SettingsTabView(client: client)
                 .tabItem { Label("Connection", systemImage: "network") }
+        }
+    }
+}
+
+struct VaultTabView: View {
+    @ObservedObject var client: DowseCompanionClient
+    @ObservedObject var vault: EssentialsVault
+    @State private var previewURL: URL?
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if !vault.isUnlocked {
+                    VStack(spacing: 16) {
+                        Spacer()
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 52))
+                            .foregroundStyle(oreGold)
+                        Text("Essentials Vault")
+                            .font(.title2.bold())
+                        Text("Your ID proofs, bank docs, travel & recovery kits stored offline and encrypted on this iPhone.")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 28)
+                        Button {
+                            Task { await vault.unlock() }
+                        } label: {
+                            Label("Unlock with Face ID", systemImage: "faceid")
+                                .font(.headline)
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(oreGold)
+                                .foregroundStyle(Color(red: 0x1A/255, green: 0x14/255, blue: 0x08/255))
+                                .clipShape(RoundedRectangle(cornerRadius: 12))
+                        }
+                        Spacer()
+                    }
+                } else {
+                    List {
+                        Section {
+                            HStack {
+                                Text(vault.statusText)
+                                    .font(.caption.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task { await vault.syncEssentials(from: client) }
+                                } label: {
+                                    Label(vault.isSyncing ? "Syncing…" : "Sync", systemImage: "arrow.clockwise")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .disabled(vault.isSyncing)
+                            }
+                        }
+                        Section("Offline Files (0 ms)") {
+                            if vault.items.isEmpty {
+                                Text("Tap Sync while connected to your Mac to save your local ID proofs, bank docs, and recovery kits offline.")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                ForEach(vault.items) { item in
+                                    Button {
+                                        previewURL = vault.localURL(for: item)
+                                    } label: {
+                                        HStack {
+                                            VStack(alignment: .leading, spacing: 3) {
+                                                Text(item.fileName).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
+                                                HStack(spacing: 6) {
+                                                    Text(item.categoryLabel)
+                                                        .font(.caption2.weight(.semibold))
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .background(oreGold.opacity(0.18))
+                                                        .foregroundStyle(oreGold)
+                                                        .clipShape(Capsule())
+                                                    Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                                                        .font(.caption2.monospaced())
+                                                        .foregroundStyle(.secondary)
+                                                }
+                                            }
+                                            Spacer()
+                                            Image(systemName: "checkmark.shield.fill")
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    .swipeActions {
+                                        Button(role: .destructive) {
+                                            vault.remove(item: item)
+                                        } label: { Label("Remove", systemImage: "trash") }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("Lock") { vault.lock() }
+                        }
+                    }
+                }
+            }
+            .quickLookPreview($previewURL)
+            .navigationTitle("Vault")
         }
     }
 }

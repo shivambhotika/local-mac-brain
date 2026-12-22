@@ -127,9 +127,12 @@ public enum SemanticConcepts {
         if tokens.contains("1password") || (tokens.contains("emergency") && tokens.contains("kit")) || tokens.contains("recovery") || tokens.contains("passkey") {
             return .credentials
         }
-        if tokens.contains("aadhaar") || tokens.contains("aadhar") || tokens.contains("adhar")
-            || tokens.contains("passport") || tokens.contains("license") || tokens.contains("licence")
-            || tokens.contains("voter") || (tokens.contains("pan") && tokens.contains("card")) {
+        let isDriversLicense = (tokens.contains("license") || tokens.contains("licence"))
+            && (tokens.contains("driver") || tokens.contains("drivers") || tokens.contains("driving") || tokens.contains("dl"))
+        let isNationalID = tokens.contains("aadhaar") || tokens.contains("aadhar") || tokens.contains("adhar")
+            || tokens.contains("passport") || tokens.contains("voter")
+            || (tokens.contains("pan") && tokens.contains("card"))
+        if isNationalID || isDriversLicense {
             return .idProof
         }
         if tokens.contains(where: { $0.hasPrefix("gstr") || $0 == "gst" || $0 == "itr" || $0 == "tds" || $0 == "form16" || $0 == "26as" }) {
