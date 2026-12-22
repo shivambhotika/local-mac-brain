@@ -35,6 +35,24 @@ public enum FileKindVisuals {
         }
     }
 
+    public static func shortBadge(for fileName: String) -> String? {
+        let ext = (fileName as NSString).pathExtension.lowercased()
+        switch ext {
+        case "pdf": return "PDF"
+        case "png": return "PNG"
+        case "jpg", "jpeg": return "JPG"
+        case "heic": return "HEIC"
+        case "xlsx", "xls", "csv": return "XLS"
+        case "docx", "doc": return "DOC"
+        case "key": return "KEY"
+        case "mp4", "mov", "m4v": return "MOV"
+        case "mp3", "m4a", "wav": return "AUD"
+        case "zip", "dmg", "pkg": return "ZIP"
+        case "md", "txt": return "TXT"
+        default: return nil
+        }
+    }
+
     public static func locationBadge(page: Int?, lineStart: Int?, mediaTimestampMs: Int?) -> String? {
         if let page {
             return "p. \(page)"

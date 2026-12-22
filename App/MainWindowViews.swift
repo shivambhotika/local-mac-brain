@@ -73,48 +73,53 @@ struct LiveCleanupView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            // Header
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("Cleanup")
-                        .font(DesignSystem.windowTitleFont)
-                    Text("Review files you can reclaim. Changes go to Trash and appear in History.")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.secondary)
-                }
+            // Header matching 03-main-window-cleanup.png (52 pt)
+            HStack(spacing: 10) {
+                Text("Cleanup")
+                    .font(DesignSystem.windowTitleFont)
+                Text("Nothing changes until you choose")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.secondary)
                 Spacer()
-                Button {
+                Button(isScanning ? "Scanning…" : "Scan again") {
                     refresh()
-                } label: {
-                    Label(isScanning ? "Scanning…" : "Rescan", systemImage: "arrow.clockwise")
                 }
                 .disabled(isScanning)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 14)
+            .frame(height: 52)
 
-            // Tiles
+            // Summary tiles with 24 pt tabular figure + ore border on active tile
             HStack(spacing: 12) {
                 ForEach(tiles) { tile in
+                    let parts = tile.detail.components(separatedBy: " · ")
+                    let primaryMetric = parts.count >= 2 ? parts[1] : tile.detail
+                    let subLabel = parts.count >= 2 ? parts[0] : (tile.id == "near" ? "suggestions" : "")
                     Button {
                         selectedTileID = tile.id
                         selectedPaths.removeAll()
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
                             Text(tile.title)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
-                            Text(tile.detail)
-                                .font(DesignSystem.monoFont)
+                                .font(.system(size: 12))
                                 .foregroundStyle(.secondary)
+                            Text(primaryMetric)
+                                .font(.system(size: 24, weight: .bold))
+                                .monospacedDigit()
+                                .foregroundStyle(.primary)
+                            if !subLabel.isEmpty {
+                                Text(subLabel)
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(12)
-                        .background(selectedTileID == tile.id ? DesignSystem.ore.opacity(0.10) : Color.primary.opacity(0.03))
+                        .padding(14)
+                        .background(Color.primary.opacity(0.025))
                         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .strokeBorder(selectedTileID == tile.id ? DesignSystem.ore : DesignSystem.hairline, lineWidth: selectedTileID == tile.id ? 1.5 : 1)
+                                .strokeBorder(selectedTileID == tile.id ? DesignSystem.ore : DesignSystem.hairline, lineWidth: selectedTileID == tile.id ? 1.2 : 1)
                         )
                     }
                     .buttonStyle(.plain)
@@ -221,11 +226,11 @@ struct LiveCleanupView: View {
                         }
                     }
                 }
-                Button("Review Trash…") {
+                Button("Move \(Self.formatBytes(selectedBytes)) to Trash") {
                     trashReview = selectedPaths.sorted()
                     reviewingTrash = true
                 }
-                .buttonStyle(.borderedProminent)
+                .buttonStyle(DesignSystem.OreButtonStyle())
                 .disabled(selectedPaths.isEmpty || isScanning)
             }
             .padding(.horizontal, 20)

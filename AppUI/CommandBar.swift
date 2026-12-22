@@ -268,11 +268,15 @@ public struct CommandBarView: View {
             if mode != .search {
                 Text(mode == .ask ? "Ask" : "Do")
                     .font(DesignSystem.sectionLabelFont)
-                    .foregroundStyle(DesignSystem.onOreFill)
+                    .foregroundStyle(DesignSystem.accentText)
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(DesignSystem.ore.opacity(0.9))
+                    .background(DesignSystem.ore.opacity(0.18))
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .strokeBorder(DesignSystem.ore.opacity(0.35), lineWidth: 1)
+                    )
                     .accessibilityLabel(Text(mode == .ask ? "Ask mode" : "Do mode"))
             }
             Image(systemName: "magnifyingglass")
@@ -392,14 +396,26 @@ public struct CommandBarView: View {
     }
 
     private func rowView(_ row: CommandBarRow, selected: Bool) -> some View {
-        HStack(spacing: 12) {
-            Image(systemName: row.kindIcon)
-                .font(.system(size: 13))
-                .foregroundStyle(.white)
-                .frame(width: 26, height: 26)
-                .background(row.kindTint)
-                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .accessibilityHidden(true)
+        let badgeLabel = FileKindVisuals.shortBadge(for: row.title)
+        return HStack(spacing: 12) {
+            Group {
+                if let badgeLabel, row.kindIcon != "arrow.right" {
+                    Text(badgeLabel)
+                        .font(.system(size: 8.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(row.kindTint)
+                        .frame(width: 26, height: 26)
+                        .background(row.kindTint.opacity(0.18))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                } else {
+                    Image(systemName: row.kindIcon)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(row.kindIcon == "arrow.right" ? DesignSystem.ore : .white)
+                        .frame(width: 26, height: 26)
+                        .background(row.kindIcon == "arrow.right" ? DesignSystem.ore.opacity(0.16) : row.kindTint)
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+            }
+            .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 1) {
                 highlightedTitle(row)
                     .font(DesignSystem.bodyFont)
@@ -422,6 +438,8 @@ public struct CommandBarView: View {
         .padding(.horizontal, 16)
         .frame(height: 44) // fixed row height: results update in place without jumps
         .background(selected ? DesignSystem.rowSelected : .clear)
+        .clipShape(RoundedRectangle(cornerRadius: selected ? 8 : 0, style: .continuous))
+        .padding(.horizontal, selected ? 8 : 0)
         .accessibilityElement(children: .combine)
         .accessibilityLabel(Text("\(row.title), \(row.kindIcon), \(row.location ?? ""), match"))
     }
