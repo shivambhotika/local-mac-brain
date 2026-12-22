@@ -16,7 +16,7 @@ public struct ExclusionRules: Sendable {
     }
 
     public static let defaults = ExclusionRules(directoryNames: [
-        ".git", "node_modules", "DerivedData", ".build", "target",
+        ".git", "node_modules", "DerivedData", ".build", "build", "target",
         "Library", "Caches", ".Trash", ".dowse-snapshots", ".DS_Store"
     ])
 

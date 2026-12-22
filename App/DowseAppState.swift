@@ -138,6 +138,11 @@ public final class DowseAppState: ObservableObject {
         coordinator.start()
         reloadFolders()
         refreshStatus()
+        // Keep watched folders fresh on launch (skips unchanged & iCloud dataless files).
+        let accessibleRoots = bookmarkStore.resolveWatchRoots().filter(\.isAccessible).map(\.root)
+        if !accessibleRoots.isEmpty {
+            scanRoots(accessibleRoots)
+        }
     }
 
     // MARK: - Folders

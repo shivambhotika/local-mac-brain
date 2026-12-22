@@ -7,14 +7,6 @@ import Engine
 /// Dowse Companion Server (`dowse-server`).
 /// Serves the responsive Phone Web App and JSON REST API for the native iOS &
 /// Android companion apps over **home Wi-Fi** or **Tailscale**.
-///
-/// Security model:
-/// - Lives in its own executable outside `App/` and `Engine/` so `NetworkGate`'s
-///   zero-direct-networking invariant remains 100% intact.
-/// - Off by default; launched only when the user enables Phone Access in Settings.
-/// - Requires a 6-digit pairing code (exchanged for a 30-day revocable Bearer token).
-/// - Strictly read-only: serves only indexed, non-deleted files (zero path traversal).
-
 struct PairedSession: Codable {
     var token: String
     var deviceName: String
@@ -24,6 +16,7 @@ struct PairedSession: Codable {
 
 final class CompanionServer: @unchecked Sendable {
     private let database: BrainDatabase
+    private let searchEngine: SearchEngine
     private let hybrid: HybridSearch
     private let askEngine: AskEngine
     private let port: UInt16
@@ -35,6 +28,7 @@ final class CompanionServer: @unchecked Sendable {
 
     init(database: BrainDatabase, port: UInt16, pairingCode: String) {
         self.database = database
+        self.searchEngine = SearchEngine(database: database)
         self.hybrid = HybridSearch(database: database, embeddings: AppleNaturalLanguageEmbeddingProvider())
         self.askEngine = AskEngine(answerer: NativeAnswerGenerator())
         self.port = port
@@ -123,13 +117,11 @@ final class CompanionServer: @unchecked Sendable {
         let path = urlComps?.path ?? target
         let queryItems = urlComps?.queryItems ?? []
 
-        // Public CORS preflight
         if method == "OPTIONS" {
             send(connection, status: "204 No Content", contentType: "text/plain", body: Data())
             return
         }
 
-        // Public Phone Web App & Health check
         if method == "GET" && path == "/" {
             send(connection, status: "200 OK", contentType: "text/html; charset=utf-8", body: Data(Self.phoneWebAppHTML.utf8))
             return
@@ -141,7 +133,7 @@ final class CompanionServer: @unchecked Sendable {
             sendJSON(connection, object: [
                 "ok": true,
                 "service": "dowse-server",
-                "version": "1.0.0",
+                "version": "1.1.0",
                 "host": Host.current().localizedName ?? "Mac",
                 "files": fileCount,
                 "tailscaleIP": Self.detectTailscaleIP() ?? NSNull()
@@ -149,7 +141,6 @@ final class CompanionServer: @unchecked Sendable {
             return
         }
 
-        // Pairing endpoint: 6-digit code -> 30-day Bearer token
         if method == "POST" && path == "/api/pair" {
             guard let jsonData = bodyString.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
@@ -172,7 +163,6 @@ final class CompanionServer: @unchecked Sendable {
             return
         }
 
-        // All remaining endpoints require a valid paired Bearer token (or ?token= for direct file links).
         let bearer = headers["authorization"]?.replacingOccurrences(of: "Bearer ", with: "")
             ?? queryItems.first(where: { $0.name == "token" })?.value
         guard let bearer, isTokenValid(bearer) else {
@@ -182,21 +172,115 @@ final class CompanionServer: @unchecked Sendable {
 
         switch (method, path) {
         case ("GET", "/api/search"):
-            let q = queryItems.first(where: { $0.name == "q" })?.value ?? ""
-            let limit = min(max(Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "20") ?? 20, 1), 50)
+            let q = (queryItems.first(where: { $0.name == "q" })?.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let kindFilter = (queryItems.first(where: { $0.name == "kind" })?.value ?? "all").lowercased()
+            let limit = min(max(Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "25") ?? 25, 1), 60)
             let start = Date()
-            let hits = (try? await hybrid.search(query: q, limit: limit).results) ?? []
+
+            struct UnifiedHit: Sendable {
+                let fileID: String
+                let chunkID: String
+                let fileName: String
+                let path: String
+                let ext: String
+                let byteSize: Int64
+                let modifiedAt: Double
+                let snippet: String
+                let pageNumber: Int?
+                let lineStart: Int?
+                let mediaTimestampMs: Int?
+                let matchKind: String
+            }
+
+            // 1. Exact filename/path search FIRST (instant, zero false positives).
+            var seenFileIDs = Set<String>()
+            var combined: [UnifiedHit] = []
+
+            let nameHits = (try? searchEngine.search(query: q, limit: limit * 2)) ?? []
+            if !nameHits.isEmpty {
+                let ids = nameHits.map(\.id)
+                let metaMap: [String: (Int64, Double)] = (try? await database.queue.read { db in
+                    var map: [String: (Int64, Double)] = [:]
+                    for id in ids {
+                        if let row = try Row.fetchOne(db, sql: "SELECT byte_size, modified_at FROM files WHERE id = ?", arguments: [id]) {
+                            map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
+                        }
+                    }
+                    return map
+                }) ?? [:]
+
+                for hit in nameHits where seenFileIDs.insert(hit.id).inserted {
+                    let ext = ((hit.fileName as NSString).pathExtension).lowercased()
+                    guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: kindFilter) else { continue }
+                    let meta = metaMap[hit.id] ?? (hit.byteSize, 0)
+                    combined.append(UnifiedHit(
+                        fileID: hit.id,
+                        chunkID: hit.id,
+                        fileName: hit.fileName,
+                        path: hit.path,
+                        ext: ext,
+                        byteSize: meta.0,
+                        modifiedAt: meta.1,
+                        snippet: "",
+                        pageNumber: nil,
+                        lineStart: nil,
+                        mediaTimestampMs: nil,
+                        matchKind: "name"
+                    ))
+                }
+            }
+
+            // 2. Lexical chunk content search ONLY (no unfiltered vector junk when term is missing!).
+            let contentHits = (try? await hybrid.search(query: q, limit: limit * 2, includeVectorLeg: false).results) ?? []
+            if !contentHits.isEmpty {
+                let ids = contentHits.map(\.fileID).filter { !seenFileIDs.contains($0) }
+                let metaMap: [String: (Int64, Double)] = (try? await database.queue.read { db in
+                    var map: [String: (Int64, Double)] = [:]
+                    for id in ids {
+                        if let row = try Row.fetchOne(db, sql: "SELECT byte_size, modified_at FROM files WHERE id = ?", arguments: [id]) {
+                            map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
+                        }
+                    }
+                    return map
+                }) ?? [:]
+
+                for hit in contentHits where seenFileIDs.insert(hit.fileID).inserted {
+                    let ext = ((hit.fileName as NSString).pathExtension).lowercased()
+                    guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: kindFilter) else { continue }
+                    let meta = metaMap[hit.fileID] ?? (0, 0)
+                    let cleanSnippet = hit.snippet.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    combined.append(UnifiedHit(
+                        fileID: hit.fileID,
+                        chunkID: hit.chunkID,
+                        fileName: hit.fileName,
+                        path: hit.path,
+                        ext: ext,
+                        byteSize: meta.0,
+                        modifiedAt: meta.1,
+                        snippet: cleanSnippet.count >= 12 ? String(cleanSnippet.prefix(180)) : "",
+                        pageNumber: hit.pageNumber,
+                        lineStart: hit.lineStart,
+                        mediaTimestampMs: hit.mediaTimestampMs,
+                        matchKind: "content"
+                    ))
+                }
+            }
+
             let latencyMs = Date().timeIntervalSince(start) * 1000
-            let items: [[String: Any]] = hits.map { hit in
+            let items: [[String: Any]] = combined.prefix(limit).map { hit in
                 [
                     "fileID": hit.fileID,
                     "chunkID": hit.chunkID,
                     "fileName": hit.fileName,
                     "path": hit.path,
+                    "ext": hit.ext,
+                    "byteSize": hit.byteSize,
+                    "modifiedAt": hit.modifiedAt,
                     "snippet": hit.snippet,
                     "pageNumber": hit.pageNumber as Any,
                     "lineStart": hit.lineStart as Any,
-                    "mediaTimestampMs": hit.mediaTimestampMs as Any
+                    "mediaTimestampMs": hit.mediaTimestampMs as Any,
+                    "matchKind": hit.matchKind
                 ]
             }
             sendJSON(connection, object: ["query": q, "latencyMs": (latencyMs * 10).rounded() / 10, "results": items])
@@ -205,25 +289,27 @@ final class CompanionServer: @unchecked Sendable {
             struct RecentRow: Sendable {
                 let fileID: String; let fileName: String; let path: String; let ext: String; let byteSize: Int64; let modifiedAt: Double
             }
-            let limit = min(max(Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "25") ?? 25, 1), 50)
+            let kindFilter = (queryItems.first(where: { $0.name == "kind" })?.value ?? "all").lowercased()
+            let limit = min(max(Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "30") ?? 30, 1), 60)
             let fetchedRows: [RecentRow] = (try? await database.queue.read { db in
                 let fetched = try Row.fetchAll(db, sql: """
                     SELECT id, file_name, current_path, file_extension, byte_size, modified_at
                     FROM files WHERE is_deleted = 0
-                    ORDER BY modified_at DESC LIMIT ?
-                    """, arguments: [limit])
+                    ORDER BY modified_at DESC LIMIT 120
+                    """)
                 return fetched.map { row in
                     RecentRow(
                         fileID: (row["id"] as String?) ?? "",
                         fileName: (row["file_name"] as String?) ?? "",
                         path: (row["current_path"] as String?) ?? "",
-                        ext: (row["file_extension"] as String?) ?? "",
+                        ext: ((row["file_extension"] as String?) ?? "").lowercased(),
                         byteSize: (row["byte_size"] as Int64?) ?? 0,
                         modifiedAt: (row["modified_at"] as Double?) ?? 0
                     )
                 }
             }) ?? []
-            let rows: [[String: Any]] = fetchedRows.map { r in
+            let filtered = fetchedRows.filter { Self.matchesKind(ext: $0.ext, fileName: $0.fileName, filter: kindFilter) }.prefix(limit)
+            let rows: [[String: Any]] = filtered.map { r in
                 ["fileID": r.fileID, "fileName": r.fileName, "path": r.path, "ext": r.ext, "byteSize": r.byteSize, "modifiedAt": r.modifiedAt]
             }
             sendJSON(connection, object: ["files": rows])
@@ -237,7 +323,7 @@ final class CompanionServer: @unchecked Sendable {
             }
             let start = Date()
             let response = try? await askEngine.ask(question: question) { q in
-                let hits = (try? await self.hybrid.search(query: q, limit: 8).results) ?? []
+                let hits = (try? await self.hybrid.search(query: q, limit: 8, includeVectorLeg: false).results) ?? []
                 return hits.map {
                     RetrievedChunk(chunkID: $0.chunkID, fileID: $0.fileID, fileName: $0.fileName, path: $0.path, text: $0.snippet, pageNumber: $0.pageNumber, mediaTimestampMs: $0.mediaTimestampMs, lineStart: $0.lineStart, lineEnd: $0.lineEnd)
                 }
@@ -266,6 +352,7 @@ final class CompanionServer: @unchecked Sendable {
                 sendJSON(connection, status: "400 Bad Request", object: ["error": "id is required"])
                 return
             }
+            let inline = queryItems.first(where: { $0.name == "inline" })?.value == "1"
             let record: (name: String, path: String)? = try? await database.queue.read { db in
                 guard let row = try Row.fetchOne(db, sql: """
                     SELECT file_name, current_path FROM files WHERE id = ? AND is_deleted = 0
@@ -276,20 +363,43 @@ final class CompanionServer: @unchecked Sendable {
                 sendJSON(connection, status: "404 Not Found", object: ["error": "File unavailable or drive unplugged"])
                 return
             }
-            send(
-                connection,
-                status: "200 OK",
-                contentType: "application/octet-stream",
-                extraHeaders: ["Content-Disposition": "attachment; filename=\"\(record.name)\""],
-                body: fileData
-            )
+            let mime = inline ? Self.mimeType(for: record.name) : "application/octet-stream"
+            let disposition = inline ? "inline; filename=\"\(record.name)\"" : "attachment; filename=\"\(record.name)\""
+            send(connection, status: "200 OK", contentType: mime, extraHeaders: ["Content-Disposition": disposition], body: fileData)
 
         default:
             sendJSON(connection, status: "404 Not Found", object: ["error": "Not found"])
         }
     }
 
-    // MARK: - Sessions & Tailscale
+    private static func matchesKind(ext: String, fileName: String, filter: String) -> Bool {
+        let lower = fileName.lowercased()
+        switch filter {
+        case "pdf": return ext == "pdf"
+        case "img", "images": return ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"].contains(ext)
+        case "screenshots": return lower.hasPrefix("screenshot") || lower.hasPrefix("screen shot") || lower.hasPrefix("cleanshot")
+        case "doc", "docs": return ["md", "txt", "rtf", "doc", "docx", "pages", "csv", "xlsx", "xls", "key"].contains(ext)
+        case "code": return ["swift", "py", "js", "ts", "tsx", "rs", "go", "c", "cpp", "h", "json", "sql", "sh", "kt"].contains(ext)
+        default: return true
+        }
+    }
+
+    private static func mimeType(for fileName: String) -> String {
+        switch (fileName as NSString).pathExtension.lowercased() {
+        case "pdf": return "application/pdf"
+        case "png": return "image/png"
+        case "jpg", "jpeg": return "image/jpeg"
+        case "heic": return "image/heic"
+        case "gif": return "image/gif"
+        case "webp": return "image/webp"
+        case "txt", "md", "swift", "py", "js", "ts", "json", "csv": return "text/plain; charset=utf-8"
+        case "mp4", "m4v": return "video/mp4"
+        case "mov": return "video/quicktime"
+        case "mp3": return "audio/mpeg"
+        case "m4a": return "audio/mp4"
+        default: return "application/octet-stream"
+        }
+    }
 
     private func loadSessions() -> [PairedSession] {
         guard let json = try? database.setting(forKey: Self.sessionsKey),
@@ -320,7 +430,6 @@ final class CompanionServer: @unchecked Sendable {
         return Data(bytes).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Detects the active Tailscale CGNAT IPv4 address (`100.64.0.0/10`) using `getifaddrs`.
     static func detectTailscaleIP() -> String? {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let first = ifaddr else { return nil }
@@ -341,8 +450,6 @@ final class CompanionServer: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - HTTP Helpers
-
     private func sendJSON(_ connection: NWConnection, status: String = "200 OK", object: [String: Any]) {
         let data = (try? JSONSerialization.data(withJSONObject: object)) ?? Data("{}".utf8)
         send(connection, status: status, contentType: "application/json", body: data)
@@ -359,63 +466,195 @@ final class CompanionServer: @unchecked Sendable {
         })
     }
 
-    // MARK: - Embedded Responsive Phone Web App
+    // MARK: - Upgraded Responsive Phone Web App (Live Search-as-you-type, Filters, Rich Cards)
 
     private static let phoneWebAppHTML = """
     <!doctype html>
     <html lang="en"><head>
-    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-    <title>Dowse — Mobile</title>
+    <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <title>Dowse</title>
     <style>
-      :root{--bg:#0b0b0d;--card:#18181b;--line:rgba(255,255,255,.09);--text:#f2f2f3;--muted:#9a9aa2;--ore:#f5b84a;}
-      @media(prefers-color-scheme:light){:root{--bg:#f5f5f7;--card:#fff;--line:rgba(0,0,0,.09);--text:#1d1d1f;--muted:#6e6e73;--ore:#9a5b0b;}}
-      *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:15px -apple-system,system-ui,sans-serif;padding:18px;max-width:680px;margin-inline:auto}
-      h1{font-size:22px;margin:0 0 4px}p.sub{color:var(--muted);margin:0 0 18px;font-size:13px}
-      input,button{font:inherit;border-radius:10px;border:1px solid var(--line);padding:11px 14px;background:var(--card);color:var(--text)}
-      input{width:100%}button{cursor:pointer;font-weight:600;background:var(--ore);color:#1a1408;border:none}
-      .row{display:flex;gap:8px;margin-bottom:14px}.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px;margin-bottom:10px}
-      .meta{color:var(--muted);font-size:12px;font-family:ui-monospace,monospace}.hidden{display:none}
-      a.dl{color:var(--ore);text-decoration:none;font-size:13px;font-weight:600}
+      :root{--bg:#0b0b0d;--card:#151518;--line:rgba(255,255,255,.08);--text:#f2f2f3;--muted:#9a9aa2;--dim:#6e6e76;--ore:#f5b84a;--chip:#1e1e22;}
+      @media(prefers-color-scheme:light){:root{--bg:#f5f5f7;--card:#fff;--line:rgba(0,0,0,.08);--text:#1d1d1f;--muted:#6e6e73;--dim:#8e8e93;--ore:#9a5b0b;--chip:#e9e9ee;}}
+      *{box-sizing:border-box}
+      body{margin:0;background:var(--bg);color:var(--text);font:15px -apple-system,system-ui,sans-serif;padding:16px 14px 40px;max-width:640px;margin-inline:auto;overflow-x:hidden}
+      header{display:flex;align-items:center;justify-content:space-between;margin-bottom:14px}
+      h1{font-size:24px;letter-spacing:-.5px;margin:0}
+      .dot{width:8px;height:8px;border-radius:99px;background:#34c759;display:inline-block;margin-right:6px}
+      .status-pill{font-size:12px;color:var(--muted);display:flex;align-items:center}
+      .search-wrap{position:relative;margin-bottom:10px}
+      input#q,input#code{width:100%;font:16px -apple-system,system-ui,sans-serif;border-radius:12px;border:1px solid var(--line);padding:12px 38px 12px 14px;background:var(--card);color:var(--text);outline:none;-webkit-appearance:none}
+      input#q:focus{border-color:var(--ore)}
+      .clear-btn{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:var(--chip);color:var(--muted);border:none;border-radius:99px;width:24px;height:24px;font-size:14px;cursor:pointer;display:none}
+      .chips{display:flex;gap:7px;overflow-x:auto;padding-bottom:6px;margin-bottom:8px;-webkit-overflow-scrolling:touch}
+      .chips::-webkit-scrollbar{display:none}
+      .chip{flex:0 0 auto;border:1px solid var(--line);background:var(--card);color:var(--muted);padding:6px 12px;border-radius:99px;font-size:13px;font-weight:500;cursor:pointer}
+      .chip.active{background:rgba(245,184,74,.16);color:var(--ore);border-color:rgba(245,184,74,.4)}
+      .meta-bar{font-size:12px;color:var(--dim);font-family:ui-monospace,monospace;margin-bottom:10px;display:flex;justify-content:space-between}
+      .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px;overflow:hidden}
+      .card-top{display:flex;gap:10px;align-items:flex-start}
+      .badge{flex:0 0 38px;height:38px;border-radius:9px;display:flex;align-items:center;justify-content:center;font-size:10px;font-weight:800;letter-spacing:.3px;background:var(--chip);color:var(--muted)}
+      .b-pdf{background:rgba(255,69,58,.18);color:#ff453a}
+      .b-img{background:rgba(94,92,230,.18);color:#7d7aff}
+      .b-doc{background:rgba(10,132,255,.18);color:#3a9dff}
+      .b-code{background:rgba(48,209,88,.18);color:#30d158}
+      .card-body{min-width:0;flex:1}
+      .fname{font-size:15px;font-weight:600;word-break:break-word;line-height:1.25}
+      .sub{font-size:12px;color:var(--muted);margin-top:3px;font-family:ui-monospace,monospace;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+      .snip{font-size:13px;color:var(--muted);margin-top:7px;line-height:1.35;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+      .actions{display:flex;gap:8px;margin-top:10px;padding-top:9px;border-top:1px solid var(--line)}
+      .btn{font-size:13px;font-weight:600;text-decoration:none;padding:6px 12px;border-radius:8px;background:var(--chip);color:var(--text)}
+      .btn-ore{background:rgba(245,184,74,.16);color:var(--ore)}
+      .pair-btn{width:100%;margin-top:10px;font:600 15px -apple-system,system-ui,sans-serif;border-radius:12px;padding:12px;border:none;background:var(--ore);color:#1a1408;cursor:pointer}
+      .empty{text-align:center;color:var(--muted);padding:36px 16px;font-size:14px}
+      .tip{font-size:12px;color:var(--dim);margin-top:18px;line-height:1.45;padding:12px;border-radius:12px;border:1px solid var(--line);background:var(--card)}
+      .hidden{display:none}
     </style></head><body>
-    <h1>Dowse</h1><p class="sub">Local Mac search &amp; files over Tailscale or Wi-Fi · Zero cloud</p>
+    <header>
+      <h1>Dowse</h1>
+      <div class="status-pill"><span class="dot"></span><span id="hostLbl">Local Mac</span></div>
+    </header>
+
     <div id="pair" class="card">
-      <div style="margin-bottom:8px;font-weight:600">Enter 6-digit pairing code from your Mac</div>
-      <div class="row"><input id="code" inputmode="numeric" placeholder="123456"><button onclick="doPair()">Pair</button></div>
-      <div id="pairErr" class="meta"></div>
+      <div style="font-weight:600;margin-bottom:6px">Pair with your Mac</div>
+      <div style="font-size:13px;color:var(--muted);margin-bottom:12px">Enter the 6-digit code shown on your Mac. Stays paired for 30 days.</div>
+      <input id="code" inputmode="numeric" maxlength="6" placeholder="6-digit pairing code">
+      <button class="pair-btn" onclick="doPair()">Pair Mac</button>
+      <div id="pairErr" style="color:#ff453a;font-size:12px;margin-top:8px"></div>
     </div>
+
     <div id="app" class="hidden">
-      <div class="row"><input id="q" placeholder="Search files or start with ? to ask…"><button onclick="run()">Go</button></div>
-      <div id="status" class="meta" style="margin-bottom:10px"></div>
+      <div class="search-wrap">
+        <input id="q" type="search" autocomplete="off" autocorrect="off" placeholder="Search files, or start with ? to ask…">
+        <button id="clr" class="clear-btn" onclick="clearSearch()">×</button>
+      </div>
+      <div class="chips" id="chips">
+        <button class="chip active" data-k="all">All</button>
+        <button class="chip" data-k="pdf">PDFs</button>
+        <button class="chip" data-k="doc">Docs</button>
+        <button class="chip" data-k="img">Images</button>
+        <button class="chip" data-k="code">Code</button>
+      </div>
+      <div class="meta-bar"><span id="status">Loading…</span><span id="lat"></span></div>
       <div id="out"></div>
+      <div class="tip"><b>On the go:</b> Install <b>Tailscale</b> (free) on your Mac and iPhone, leave your Mac awake, and open your Mac's <code>100.x.y.z:7842</code> URL from anywhere. Tip: tap Share → <b>Add to Home Screen</b> in Safari for an app-like experience.</div>
     </div>
+
     <script>
       let tok = localStorage.getItem('dowse_tok') || '';
-      if(tok){pair.classList.add('hidden');app.classList.remove('hidden');loadRecent();}
-      async function doPair(){
-        const r = await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:code.value,deviceName:navigator.userAgent.slice(0,40)})});
-        const j = await r.json();
-        if(!r.ok){pairErr.textContent=j.error||'Failed';return;}
-        tok=j.token;localStorage.setItem('dowse_tok',tok);pair.classList.add('hidden');app.classList.remove('hidden');loadRecent();
+      let kind = 'all';
+      let timer = null;
+      const $ = id => document.getElementById(id);
+
+      function fmtBytes(b){
+        if(!b || b<=0) return '—';
+        if(b<1024) return b+' B';
+        if(b<1048576) return (b/1024).toFixed(0)+' KB';
+        if(b<1073741824) return (b/1048576).toFixed(1)+' MB';
+        return (b/1073741824).toFixed(2)+' GB';
       }
-      async function loadRecent(){
-        const r = await fetch('/api/recent',{headers:{Authorization:'Bearer '+tok}});
-        if(!r.ok)return; const j=await r.json();
-        status.textContent='Recent files on your Mac';
-        out.innerHTML=(j.files||[]).map(f=>`<div class="card"><div><b>${f.fileName}</b></div><div class="meta">${f.path}</div><a class="dl" href="/api/file?id=${encodeURIComponent(f.fileID)}&token=${encodeURIComponent(tok)}">Download</a></div>`).join('');
+      function fmtDate(ts){
+        if(!ts) return '';
+        const d = new Date(ts*1000);
+        return d.toLocaleDateString(undefined,{month:'short',day:'numeric'});
       }
-      async function run(){
-        const v=q.value.trim(); if(!v)return loadRecent();
-        if(v.startsWith('?')){
-          const r=await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:JSON.stringify({question:v.slice(1).trim()})});
-          const j=await r.json(); status.textContent=`Answered in ${j.latencyMs} ms`;
-          if(j.outcome==='answered'){out.innerHTML=`<div class="card">${j.sentences.map(s=>s.text+' ['+s.citations.join(',')+']').join(' ')}</div>`+j.sources.map(s=>`<div class="card"><b>[${s.index}] ${s.fileName}</b><div class="meta">${s.path}</div></div>`).join('');}
-          else{out.innerHTML=`<div class="card">I couldn't find that. Closest: ${(j.closestFiles||[]).join(', ')}</div>`;}
+      function shortPath(p){
+        return (p||'').replace(/^\\/Users\\/[^\\/]+/, '~').replace(/\\/[^\\/]+$/, '');
+      }
+      function badgeInfo(name, ext){
+        const e = (ext || (name.split('.').pop()||'')).toLowerCase();
+        if(e==='pdf') return ['PDF','b-pdf'];
+        if(['png','jpg','jpeg','heic','webp','gif'].includes(e)) return [e.toUpperCase().slice(0,4),'b-img'];
+        if(['md','txt','doc','docx','rtf','csv','xlsx','xls','pages','key'].includes(e)) return [e.toUpperCase().slice(0,4),'b-doc'];
+        if(['swift','py','js','ts','tsx','rs','go','c','cpp','h','json','kt','sql','sh'].includes(e)) return [e.toUpperCase().slice(0,4),'b-code'];
+        return [e ? e.toUpperCase().slice(0,4) : 'FILE',''];
+      }
+      function esc(s){return String(s||'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));}
+
+      function renderFiles(files, emptyMsg){
+        if(!files || !files.length){
+          $('out').innerHTML = `<div class="empty">${emptyMsg}</div>`;
           return;
         }
-        const r=await fetch('/api/search?q='+encodeURIComponent(v),{headers:{Authorization:'Bearer '+tok}});
-        const j=await r.json(); status.textContent=`${j.results.length} results · ${j.latencyMs} ms`;
-        out.innerHTML=(j.results||[]).map(f=>`<div class="card"><div><b>${f.fileName}</b></div><div style="font-size:13px;margin:4px 0">${f.snippet||''}</div><div class="meta">${f.path}</div><a class="dl" href="/api/file?id=${encodeURIComponent(f.fileID)}&token=${encodeURIComponent(tok)}">Download</a></div>`).join('');
+        $('out').innerHTML = files.map(f=>{
+          const [lbl, cls] = badgeInfo(f.fileName, f.ext);
+          const meta = [fmtBytes(f.byteSize), fmtDate(f.modifiedAt), shortPath(f.path)].filter(Boolean).join(' · ');
+          const loc = f.pageNumber ? `p. ${f.pageNumber} · ` : '';
+          const dl = `/api/file?id=${encodeURIComponent(f.fileID)}&token=${encodeURIComponent(tok)}`;
+          const pv = dl + '&inline=1';
+          return `<div class="card">
+            <div class="card-top">
+              <div class="badge ${cls}">${lbl}</div>
+              <div class="card-body">
+                <div class="fname">${esc(f.fileName)}</div>
+                <div class="sub">${esc(loc + meta)}</div>
+              </div>
+            </div>
+            ${f.snippet ? `<div class="snip">${esc(f.snippet)}</div>` : ''}
+            <div class="actions">
+              <a class="btn btn-ore" href="${pv}" target="_blank">Preview</a>
+              <a class="btn" href="${dl}">Download</a>
+            </div>
+          </div>`;
+        }).join('');
       }
+
+      async function doPair(){
+        const r = await fetch('/api/pair',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('code').value,deviceName:'iPhone Web'})});
+        const j = await r.json();
+        if(!r.ok){$('pairErr').textContent=j.error||'Invalid code';return;}
+        tok=j.token; localStorage.setItem('dowse_tok',tok);
+        $('pair').classList.add('hidden'); $('app').classList.remove('hidden');
+        loadHealth(); loadRecent();
+      }
+      async function loadHealth(){
+        try{const r=await fetch('/api/health');const j=await r.json();if(j.host)$('hostLbl').textContent=j.host+' · '+(j.files||0)+' files';}catch{}
+      }
+      async function loadRecent(){
+        $('status').textContent='Recent files'; $('lat').textContent='';
+        const r = await fetch('/api/recent?kind='+encodeURIComponent(kind)+'&limit=30',{headers:{Authorization:'Bearer '+tok}});
+        if(r.status===401){localStorage.removeItem('dowse_tok');location.reload();return;}
+        const j = await r.json();
+        renderFiles(j.files, 'No files indexed in this category yet.');
+      }
+      async function runQuery(){
+        const v = $('q').value.trim();
+        $('clr').style.display = v ? 'block' : 'none';
+        if(!v) return loadRecent();
+        if(v.startsWith('?')){
+          const q = v.slice(1).trim();
+          if(q.length<3){$('status').textContent='Keep typing your question…';return;}
+          $('status').textContent='Asking your Mac…';
+          const r = await fetch('/api/ask',{method:'POST',headers:{'Content-Type':'application/json',Authorization:'Bearer '+tok},body:JSON.stringify({question:q})});
+          const j = await r.json();
+          $('status').textContent='Ask'; $('lat').textContent=(j.latencyMs||0)+' ms';
+          if(j.outcome==='answered'){
+            $('out').innerHTML = `<div class="card"><div style="font-size:16px;font-weight:600;line-height:1.4">${j.sentences.map(s=>esc(s.text)+' <span style="color:var(--ore)">['+s.citations.join(',')+']</span>').join(' ')}</div></div>`
+              + (j.sources||[]).map(s=>`<div class="card"><div class="fname">[${s.index}] ${esc(s.fileName)}</div><div class="sub">${esc(shortPath(s.path))}</div></div>`).join('');
+          } else {
+            $('out').innerHTML = `<div class="card"><div class="fname">I couldn't find that.</div><div class="snip">Closest: ${esc((j.closestFiles||[]).join(', ')||'none')}</div></div>`;
+          }
+          return;
+        }
+        const r = await fetch('/api/search?q='+encodeURIComponent(v)+'&kind='+encodeURIComponent(kind)+'&limit=30',{headers:{Authorization:'Bearer '+tok}});
+        if(r.status===401){localStorage.removeItem('dowse_tok');location.reload();return;}
+        const j = await r.json();
+        $('status').textContent = `${(j.results||[]).length} result${(j.results||[]).length===1?'':'s'}`;
+        $('lat').textContent = (j.latencyMs||0)+' ms';
+        renderFiles(j.results, `No matches for “${esc(v)}”.`);
+      }
+      function clearSearch(){ $('q').value=''; runQuery(); $('q').focus(); }
+
+      $('q').addEventListener('input', ()=>{ clearTimeout(timer); timer = setTimeout(runQuery, 140); });
+      document.querySelectorAll('.chip').forEach(btn=>{
+        btn.addEventListener('click', ()=>{
+          document.querySelectorAll('.chip').forEach(c=>c.classList.remove('active'));
+          btn.classList.add('active'); kind = btn.dataset.k; runQuery();
+        });
+      });
+
+      if(tok){ $('pair').classList.add('hidden'); $('app').classList.remove('hidden'); loadHealth(); loadRecent(); }
     </script></body></html>
     """
 }
