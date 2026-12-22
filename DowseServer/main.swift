@@ -46,7 +46,7 @@ final class CompanionServer: @unchecked Sendable {
         let listener = try NWListener(using: params, on: nwPort)
         self.listener = listener
 
-        listener.stateUpdateHandler = { [port] state in
+        listener.stateUpdateHandler = { [weak self, port] state in
             switch state {
             case .ready:
                 let tailscaleIP = Self.detectTailscaleIP()
@@ -60,6 +60,12 @@ final class CompanionServer: @unchecked Sendable {
                    let line = String(data: data, encoding: .utf8) {
                     print(line)
                     fflush(stdout)
+                }
+                // Phase A: backfill structured document categories & entities asynchronously (metadata-only).
+                if let indexer = self?.unifiedSearch.entityIndexer {
+                    Task.detached(priority: .utility) {
+                        _ = indexer.backfillMissing(limit: 25_000)
+                    }
                 }
             case .failed(let error):
                 fputs("dowse-server failed: \(error)\n", stderr)
@@ -137,9 +143,10 @@ final class CompanionServer: @unchecked Sendable {
             sendJSON(connection, object: [
                 "ok": true,
                 "service": "dowse-server",
-                "version": "1.1.0",
+                "version": "1.2.0",
                 "host": Host.current().localizedName ?? "Mac",
                 "files": fileCount,
+                "semanticBackend": unifiedSearch.embeddingProvider.activeBackendLabel,
                 "tailscaleIP": Self.detectTailscaleIP() ?? NSNull()
             ])
             return
@@ -251,7 +258,9 @@ final class CompanionServer: @unchecked Sendable {
                     "lineStart": hit.lineStart as Any,
                     "mediaTimestampMs": hit.mediaTimestampMs as Any,
                     "matchKind": hit.matchKind,
-                    "isICloudOffloaded": hit.isICloudOffloaded
+                    "isICloudOffloaded": hit.isICloudOffloaded,
+                    "category": hit.category,
+                    "matchedConcepts": hit.matchedConcepts
                 ]
             }
             sendJSON(connection, object: ["query": q, "latencyMs": outcome.latencyMs, "results": items])
@@ -333,12 +342,29 @@ final class CompanionServer: @unchecked Sendable {
                 sendJSON(connection, object: ["outcome": "unanswerable", "latencyMs": (latencyMs * 10).rounded() / 10])
             }
 
+        case ("POST", "/api/event"):
+            guard let jsonData = bodyString.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let fileID = obj["fileID"] as? String else {
+                sendJSON(connection, status: "400 Bad Request", object: ["error": "fileID is required"])
+                return
+            }
+            let query = (obj["query"] as? String) ?? ""
+            let actionStr = (obj["action"] as? String) ?? "open"
+            let action = PersonalMemoryStore.Action(rawValue: actionStr) ?? .open
+            unifiedSearch.memory.record(query: query, fileID: fileID, action: action)
+            sendJSON(connection, object: ["ok": true])
+
         case ("GET", "/api/file"):
             guard let fileID = queryItems.first(where: { $0.name == "id" })?.value else {
                 sendJSON(connection, status: "400 Bad Request", object: ["error": "id is required"])
                 return
             }
             let inline = queryItems.first(where: { $0.name == "inline" })?.value == "1"
+            let sourceQuery = queryItems.first(where: { $0.name == "q" })?.value ?? ""
+            if !sourceQuery.isEmpty {
+                unifiedSearch.memory.record(query: sourceQuery, fileID: fileID, action: inline ? .preview : .download)
+            }
             let record: (name: String, path: String)? = try? await database.queue.read { db in
                 guard let row = try Row.fetchOne(db, sql: """
                     SELECT file_name, current_path FROM files WHERE id = ? AND is_deleted = 0

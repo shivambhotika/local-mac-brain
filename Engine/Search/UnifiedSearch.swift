@@ -1,18 +1,23 @@
 import Foundation
 import GRDB
 
-/// Single source of truth for search & ranking across **every** Dowse surface:
+/// Single source of truth for search, semantic concept matching, reranking, and
+/// personal memory across **every** Dowse surface:
 /// - Mac Command Bar (`DowseAppState`)
 /// - Phone Web App & Native iOS/Android (`dowse-server`)
 /// - Coding Agents (`dowse-mcp`)
 ///
-/// Design invariants:
-/// 1. **One tokenizer:** Splits filenames/queries on spaces, `_`, `-`, `.`, AND CamelCase
-///    boundaries so `ShivamBhotika_DriversLicense.pdf` matches `drivers`, `license`, `licence`.
-/// 2. **One ranking model:** Exact filename token match > substring > content;
-///    real user PDFs/docs in `Documents`/`Downloads` always beat code, repos, and mockups;
-///    strictly deduplicated by `fileID`.
-/// 3. **Zero surprises:** Every hit exposes `isICloudOffloaded` without ever downloading bytes.
+/// Pipeline (Phases A + B + C):
+/// 1. `QueryRewriter`: turns messy natural language ("march gst return", "my kyc docs",
+///    "bank proof") into structured core terms, concepts, month/kind/category intent.
+/// 2. Stage 1 retrieval:
+///    - Filename/path search (FTS5 explicit AND + spelling variants + LIKE fallback)
+///    - Structured `file_entities` concept & entity search (works on iCloud dataless files)
+///    - Gated lexical chunk content search (never surfaces unrelated "card"-only noise)
+/// 3. Stage 2 reranking (`TwoStageReranker`):
+///    - Fuses base lexical/folder score + entity/concept match + month/category intent
+///    - Gated contextual semantic cosine score (`SemanticVectorEngine`)
+///    - Recency-decayed personal memory boost (`PersonalMemoryStore`)
 public struct UnifiedSearch: Sendable {
     public struct Hit: Sendable, Identifiable, Equatable {
         public var id: String { fileID }
@@ -27,19 +32,29 @@ public struct UnifiedSearch: Sendable {
         public let pageNumber: Int?
         public let lineStart: Int?
         public let mediaTimestampMs: Int?
-        public let matchKind: String // "name" or "content"
+        public let matchKind: String // "name", "concept", or "content"
         public let score: Int
         public let isICloudOffloaded: Bool
+        public let category: String
+        public let matchedConcepts: [String]
     }
 
-    private let database: BrainDatabase
+    public let database: BrainDatabase
+    public let entityIndexer: EntityIndexer
+    public let memory: PersonalMemoryStore
+    public let embeddingProvider: CoreMLEmbeddingProvider
     private let searchEngine: SearchEngine
     private let hybridSearch: HybridSearch
+    private let vectorEngine: SemanticVectorEngine
 
-    public init(database: BrainDatabase, embeddings: any EmbeddingProvider = DeterministicEmbeddingProvider()) {
+    public init(database: BrainDatabase, embeddings: any EmbeddingProvider = AppleNaturalLanguageEmbeddingProvider()) {
         self.database = database
+        self.entityIndexer = EntityIndexer(database: database)
+        self.memory = PersonalMemoryStore(database: database)
+        self.embeddingProvider = CoreMLEmbeddingProvider(fallback: embeddings)
         self.searchEngine = SearchEngine(database: database)
-        self.hybridSearch = HybridSearch(database: database, embeddings: embeddings)
+        self.hybridSearch = HybridSearch(database: database, embeddings: self.embeddingProvider)
+        self.vectorEngine = SemanticVectorEngine(embedder: self.embeddingProvider, minCosineSimilarity: 0.58)
     }
 
     public func search(query: String, kindFilter: String = "all", limit: Int = 25) async throws -> (hits: [Hit], latencyMs: Double) {
@@ -48,30 +63,59 @@ public struct UnifiedSearch: Sendable {
         guard !trimmed.isEmpty else {
             return ([], 0)
         }
-        let queryTokens = Self.tokenize(trimmed)
-        let filter = kindFilter.lowercased()
+
+        // Phase C: structured query rewriting.
+        let rewritten = QueryRewriter.rewrite(trimmed)
+        let queryTokens = UnifiedSearch.tokenize(trimmed)
+        let coreTokens = rewritten.coreTerms
+        let effectiveFilter: String = {
+            let lower = kindFilter.lowercased()
+            if lower != "all" && !lower.isEmpty { return lower }
+            return rewritten.kindFilter ?? "all"
+        }()
 
         var seenFileIDs = Set<String>()
-        var candidates: [Hit] = []
+        struct RawCandidate: Sendable {
+            let fileID: String
+            let chunkID: String
+            let fileName: String
+            let path: String
+            let ext: String
+            let byteSize: Int64
+            let modifiedAt: Double
+            let snippet: String
+            let pageNumber: Int?
+            let lineStart: Int?
+            let mediaTimestampMs: Int?
+            let matchKind: String
+            let baseScore: Int
+            let category: String
+            let matchedConcepts: [String]
+            let entities: [ExtractedEntity]
+        }
+        var rawCandidates: [RawCandidate] = []
 
-        // 1. Filename/path search (FTS5 prefix + spelling variants + LIKE substring fallback).
+        // Stage 1a: Filename/path search (FTS5 prefix + spelling variants + LIKE fallback).
         let nameHits = (try? searchEngine.search(query: trimmed, limit: limit * 3)) ?? []
-        let coreTokens = queryTokens.filter { !Self.genericFileWords.contains($0) }
         let extraNameHits: [FileSearchResult]
-        if coreTokens.count >= 1 && coreTokens.count < queryTokens.count {
-            let coreQuery = coreTokens.joined(separator: " ")
-            extraNameHits = (try? searchEngine.search(query: coreQuery, limit: limit * 2)) ?? []
+        if !coreTokens.isEmpty && coreTokens.count < queryTokens.count {
+            extraNameHits = (try? searchEngine.search(query: coreTokens.joined(separator: " "), limit: limit * 2)) ?? []
         } else {
             extraNameHits = []
         }
         let allNameHits = nameHits + extraNameHits
-        let nameIDs = allNameHits.map(\.id)
-        let nameMeta = await fetchFileMeta(ids: nameIDs)
+        let nameMeta = await fetchFileMeta(ids: allNameHits.map(\.id))
         for hit in allNameHits where seenFileIDs.insert(hit.id).inserted {
             let ext = (hit.fileName as NSString).pathExtension.lowercased()
-            guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: filter) else { continue }
+            guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: effectiveFilter) else { continue }
             let meta = nameMeta[hit.id] ?? (hit.byteSize, 0)
-            let score = Self.score(
+            let extracted = SemanticConcepts.extractEntities(
+                fileName: hit.fileName,
+                path: hit.path,
+                ext: ext,
+                modifiedAt: meta.modifiedAt
+            )
+            let base = Self.score(
                 fileName: hit.fileName,
                 path: hit.path,
                 ext: ext,
@@ -79,7 +123,7 @@ public struct UnifiedSearch: Sendable {
                 queryTokens: queryTokens,
                 rawQueryLower: trimmed.lowercased()
             )
-            candidates.append(Hit(
+            rawCandidates.append(RawCandidate(
                 fileID: hit.id,
                 chunkID: hit.id,
                 fileName: hit.fileName,
@@ -92,32 +136,88 @@ public struct UnifiedSearch: Sendable {
                 lineStart: nil,
                 mediaTimestampMs: nil,
                 matchKind: "name",
-                score: score,
-                isICloudOffloaded: Self.isICloudOffloaded(path: hit.path)
+                baseScore: base,
+                category: extracted.category.rawValue,
+                matchedConcepts: rewritten.matchedConcepts,
+                entities: extracted.entities
             ))
         }
 
-        // 2. Lexical chunk content search (no unfiltered vector junk when term is absent).
+        // Stage 1b: Structured Entity & Concept Graph lookup (works for "my kyc docs", "bank proof", "tax filing").
+        let entityQueryValues = Array(Set(rewritten.expandedTerms + rewritten.matchedConcepts))
+        if !rewritten.matchedConcepts.isEmpty || rewritten.categoryHint != nil || rewritten.monthFilter != nil {
+            let entityMatches = entityIndexer.findFileIDs(
+                matchingEntities: entityQueryValues,
+                categoryFilter: rewritten.categoryHint,
+                limit: limit * 2
+            )
+            let missingIDs = entityMatches.keys.filter { !seenFileIDs.contains($0) }
+            let metaRows = await fetchFullFileRows(ids: missingIDs)
+            for row in metaRows where seenFileIDs.insert(row.id).inserted {
+                guard Self.matchesKind(ext: row.ext, fileName: row.fileName, filter: effectiveFilter) else { continue }
+                let matchInfo = entityMatches[row.id]
+                let extracted = SemanticConcepts.extractEntities(
+                    fileName: row.fileName,
+                    path: row.path,
+                    ext: row.ext,
+                    modifiedAt: row.modifiedAt
+                )
+                let base = Self.score(
+                    fileName: row.fileName,
+                    path: row.path,
+                    ext: row.ext,
+                    matchKind: "concept",
+                    queryTokens: rewritten.expandedTerms,
+                    rawQueryLower: trimmed.lowercased()
+                )
+                rawCandidates.append(RawCandidate(
+                    fileID: row.id,
+                    chunkID: row.id,
+                    fileName: row.fileName,
+                    path: row.path,
+                    ext: row.ext,
+                    byteSize: row.byteSize,
+                    modifiedAt: row.modifiedAt,
+                    snippet: "",
+                    pageNumber: nil,
+                    lineStart: nil,
+                    mediaTimestampMs: nil,
+                    matchKind: "concept",
+                    baseScore: base,
+                    category: matchInfo?.category ?? extracted.category.rawValue,
+                    matchedConcepts: matchInfo?.matchedEntities ?? rewritten.matchedConcepts,
+                    entities: extracted.entities
+                ))
+            }
+        }
+
+        // Stage 1c: Lexical chunk content search (with core-token guard against generic noise).
         let contentHits = (try? await hybridSearch.search(query: trimmed, limit: limit * 3, includeVectorLeg: false).results) ?? []
         let contentIDs = contentHits.map(\.fileID).filter { !seenFileIDs.contains($0) }
         let contentMeta = await fetchFileMeta(ids: contentIDs)
         for hit in contentHits where seenFileIDs.insert(hit.fileID).inserted {
             let ext = (hit.fileName as NSString).pathExtension.lowercased()
-            guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: filter) else { continue }
+            guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: effectiveFilter) else { continue }
             let meta = contentMeta[hit.fileID] ?? (0, 0)
             let cleanSnippet = hit.snippet
                 .replacingOccurrences(of: "\n", with: " ")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            // Require at least one non-generic query token to appear in filename or snippet
-            // so queries like "aadhar card" never surface unrelated UX books matching only "card".
             if !coreTokens.isEmpty {
                 let haystack = (hit.fileName + " " + cleanSnippet).lowercased()
                 let hasCoreMatch = coreTokens.contains { token in
-                    SearchEngine.spellingVariants(for: token).contains { haystack.contains($0) }
+                    let variants = Set(SearchEngine.spellingVariants(for: token) + (SemanticConcepts.conceptGroups[token] ?? []))
+                    return variants.contains { haystack.contains($0) }
                 }
                 if !hasCoreMatch { continue }
             }
-            let score = Self.score(
+            let extracted = SemanticConcepts.extractEntities(
+                fileName: hit.fileName,
+                path: hit.path,
+                ext: ext,
+                textSnippet: cleanSnippet,
+                modifiedAt: meta.modifiedAt
+            )
+            let base = Self.score(
                 fileName: hit.fileName,
                 path: hit.path,
                 ext: ext,
@@ -126,7 +226,7 @@ public struct UnifiedSearch: Sendable {
                 rawQueryLower: trimmed.lowercased(),
                 snippet: cleanSnippet
             )
-            candidates.append(Hit(
+            rawCandidates.append(RawCandidate(
                 fileID: hit.fileID,
                 chunkID: hit.chunkID,
                 fileName: hit.fileName,
@@ -139,12 +239,77 @@ public struct UnifiedSearch: Sendable {
                 lineStart: hit.lineStart,
                 mediaTimestampMs: hit.mediaTimestampMs,
                 matchKind: "content",
-                score: score,
-                isICloudOffloaded: Self.isICloudOffloaded(path: hit.path)
+                baseScore: base,
+                category: extracted.category.rawValue,
+                matchedConcepts: rewritten.matchedConcepts,
+                entities: extracted.entities
             ))
         }
 
-        let ranked = candidates.sorted { a, b in
+        // Phase B: Calibrated semantic cosine scoring over contextual headers
+        // (skipped when an exact filename match already dominates cleanly).
+        let topBase = rawCandidates.map(\.baseScore).max() ?? 0
+        let semanticScores: [String: Double]
+        if topBase < 210 && !rawCandidates.isEmpty {
+            let semanticInput = rawCandidates.prefix(24).map { c in
+                let header = SemanticConcepts.contextualHeader(
+                    fileName: c.fileName,
+                    path: c.path,
+                    ext: c.ext,
+                    category: DocumentCategory(rawValue: c.category) ?? .other,
+                    entities: c.entities,
+                    modifiedAt: c.modifiedAt
+                )
+                return (fileID: c.fileID, contextualText: header + (c.snippet.isEmpty ? "" : " " + c.snippet))
+            }
+            semanticScores = await vectorEngine.filterAndScore(
+                query: rewritten.expandedTerms.joined(separator: " "),
+                candidates: semanticInput
+            )
+        } else {
+            semanticScores = [:]
+        }
+
+        // Phase C: Personal memory boost + two-stage reranking fusion.
+        let memoryBoosts = memory.boosts(
+            for: queryTokens,
+            candidateIDs: rawCandidates.map(\.fileID)
+        )
+
+        let hits: [Hit] = rawCandidates.map { c in
+            let entityValues = Set(c.entities.map(\.value))
+            let entityHits = rewritten.expandedTerms.filter { entityValues.contains($0) }.count
+            let categoryMatched = rewritten.categoryHint != nil && c.category == rewritten.categoryHint
+            let monthMatched = rewritten.monthFilter != nil && entityValues.contains(rewritten.monthFilter!)
+            let finalScore = TwoStageReranker.fuse(.init(
+                baseScore: c.baseScore,
+                entityMatchCount: entityHits,
+                categoryMatchedIntent: categoryMatched,
+                monthMatchedIntent: monthMatched,
+                semanticSimilarity: semanticScores[c.fileID] ?? 0,
+                personalMemoryBoost: memoryBoosts[c.fileID] ?? 0
+            ))
+            return Hit(
+                fileID: c.fileID,
+                chunkID: c.chunkID,
+                fileName: c.fileName,
+                path: c.path,
+                ext: c.ext,
+                byteSize: c.byteSize,
+                modifiedAt: c.modifiedAt,
+                snippet: c.snippet,
+                pageNumber: c.pageNumber,
+                lineStart: c.lineStart,
+                mediaTimestampMs: c.mediaTimestampMs,
+                matchKind: c.matchKind,
+                score: finalScore,
+                isICloudOffloaded: Self.isICloudOffloaded(path: c.path),
+                category: c.category,
+                matchedConcepts: c.matchedConcepts
+            )
+        }
+
+        let ranked = hits.sorted { a, b in
             if a.score != b.score { return a.score > b.score }
             return a.modifiedAt > b.modifiedAt
         }
@@ -176,12 +341,6 @@ public struct UnifiedSearch: Sendable {
         return result.split(separator: " ").map(String.init).filter { !$0.isEmpty }
     }
 
-    /// Generic noun suffixes users often type alongside document names ("aadhar card", "resume pdf").
-    private static let genericFileWords: Set<String> = [
-        "card", "file", "files", "doc", "docs", "document", "documents",
-        "pdf", "image", "img", "photo", "pic", "copy", "scan", "my"
-    ]
-
     public static func score(
         fileName: String,
         path: String,
@@ -197,10 +356,10 @@ public struct UnifiedSearch: Sendable {
         let lowerSnippet = snippet.lowercased()
         let nameTokens = Set(tokenize(fileName))
 
-        if matchKind == "name" { score += 30 }
+        if matchKind == "name" { score += 35 }
+        else if matchKind == "concept" { score += 20 }
         if !rawQueryLower.isEmpty && lowerName.contains(rawQueryLower) { score += 50 }
 
-        // Reward every matching token (including spelling variants) in the CamelCase/underscore-split filename.
         var matchedTokens = 0
         var snippetMatchedTokens = 0
         for qt in queryTokens {
@@ -215,9 +374,9 @@ public struct UnifiedSearch: Sendable {
         }
         score += matchedTokens * 45 + snippetMatchedTokens * 20
         if !queryTokens.isEmpty && matchedTokens == queryTokens.count {
-            score += 35 // All query tokens present in filename
+            score += 35
         } else if !queryTokens.isEmpty && (matchedTokens + snippetMatchedTokens) == queryTokens.count {
-            score += 20 // All query tokens covered by filename + snippet
+            score += 20
         }
 
         // Human documents > screenshots/images > code/dev configs.
@@ -283,5 +442,37 @@ public struct UnifiedSearch: Sendable {
             }
             return map
         }) ?? [:]
+    }
+
+    private struct FullFileRow: Sendable {
+        let id: String
+        let fileName: String
+        let path: String
+        let ext: String
+        let byteSize: Int64
+        let modifiedAt: Double
+    }
+
+    private func fetchFullFileRows(ids: [String]) async -> [FullFileRow] {
+        guard !ids.isEmpty else { return [] }
+        return (try? await database.queue.read { db in
+            var rows: [FullFileRow] = []
+            for id in ids {
+                if let row = try Row.fetchOne(db, sql: """
+                    SELECT id, file_name, current_path, COALESCE(file_extension, '') AS ext, byte_size, modified_at
+                    FROM files WHERE id = ? AND is_deleted = 0
+                    """, arguments: [id]) {
+                    rows.append(FullFileRow(
+                        id: row["id"],
+                        fileName: row["file_name"],
+                        path: row["current_path"],
+                        ext: (row["ext"] as String).lowercased(),
+                        byteSize: (row["byte_size"] as Int64?) ?? 0,
+                        modifiedAt: (row["modified_at"] as Double?) ?? 0
+                    ))
+                }
+            }
+            return rows
+        }) ?? []
     }
 }

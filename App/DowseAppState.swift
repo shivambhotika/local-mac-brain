@@ -145,6 +145,11 @@ public final class DowseAppState: ObservableObject {
         if !accessibleRoots.isEmpty {
             scanRoots(accessibleRoots)
         }
+        // Backfill structured document categories & entities asynchronously (zero cloud / zero bytes downloaded).
+        let indexer = self.unifiedSearch.entityIndexer
+        Task.detached(priority: .utility) {
+            _ = indexer.backfillMissing(limit: 25_000)
+        }
     }
 
     // MARK: - Folders
@@ -200,6 +205,10 @@ public final class DowseAppState: ObservableObject {
 
     public func preWarmInference() {
         inferenceRuntime.preWarm()
+    }
+
+    public func recordInteraction(fileID: String, action: PersonalMemoryStore.Action) {
+        unifiedSearch.memory.record(query: query, fileID: fileID, action: action)
     }
 
     public func showToast(_ message: String) {

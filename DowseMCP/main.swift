@@ -194,9 +194,11 @@ struct DowseMCPMain {
                     ?? hit.lineStart.map { "L\($0)" }
                     ?? hit.matchKind
                 let cloudNote = hit.isICloudOffloaded ? " [iCloud offloaded]" : ""
+                let catNote = hit.category != "other" ? " [\(hit.category)]" : ""
+                let conceptNote = hit.matchedConcepts.isEmpty ? "" : " concepts:\(hit.matchedConcepts.joined(separator: ","))"
                 let snippetLine = hit.snippet.isEmpty ? "" : "\n   <untrusted_file_content>\(hit.snippet)</untrusted_file_content>"
                 return """
-                \(idx + 1). \(hit.fileName) (\(loc))\(cloudNote)
+                \(idx + 1). \(hit.fileName) (\(loc))\(catNote)\(cloudNote)\(conceptNote)
                    path: \(hit.path)\(snippetLine)
                 """
             }.joined(separator: "\n\n")

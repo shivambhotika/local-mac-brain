@@ -100,6 +100,39 @@ public final class BrainDatabase: @unchecked Sendable {
             try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_start INTEGER;")
             try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_end INTEGER;")
         }
+        migrator.registerMigration("schema-v5-semantic-intelligence", foreignKeyChecks: .deferred) { db in
+            // Clean any orphaned chunks left from prior manual purges before FK checks run.
+            try db.execute(sql: "DELETE FROM chunks WHERE file_id NOT IN (SELECT id FROM files);")
+            // Structured document categories, entities, banks/vendors, and dates extracted
+            // safely at index time (works even on iCloud dataless files via filename/path).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS file_entities (
+                    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_value TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (file_id, entity_type, entity_value)
+                );
+                CREATE INDEX IF NOT EXISTS idx_file_entities_file ON file_entities(file_id);
+                CREATE INDEX IF NOT EXISTS idx_file_entities_category ON file_entities(category);
+                CREATE INDEX IF NOT EXISTS idx_file_entities_lookup ON file_entities(entity_type, entity_value);
+                """)
+            // Local implicit feedback loop: remembers which files you actually open,
+            // preview, download, or cite for similar queries (zero cloud telemetry).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS interaction_events (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    query_norm TEXT NOT NULL,
+                    query_tokens TEXT NOT NULL,
+                    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_interaction_file ON interaction_events(file_id);
+                CREATE INDEX IF NOT EXISTS idx_interaction_query ON interaction_events(query_norm);
+                """)
+        }
         try migrator.migrate(queue)
     }
 

@@ -110,4 +110,82 @@ struct RealWorldSearchTests {
             return
         }
     }
+
+    @Test("Phase A+C: concept graph, entity backfill, and query rewriter solve intent queries")
+    func semanticConceptsAndQueryRewriter() async throws {
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("dowse-semantic-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let db = try BrainDatabase(path: workspace.appendingPathComponent("dowse.sqlite").path)
+        let idStore = FileIdentityStore(database: db)
+
+        let files = [
+            "Documents/Essentials/Shivam Bhotika/ShivamBhotika_Aadhar.pdf",
+            "Documents/Essentials/Shivam Bhotika/ShivamBhotika_DriversLicense.pdf",
+            "Documents/Essentials/Shivam Bhotika/ShivamBhotika_HDFC_CancelledCheque.jpeg",
+            "Documents/GSTR3B_19AEHPB7641D1ZP_032026.pdf",
+            "Documents/1Password Emergency Kit A3-7W5W8J-wispr.pdf"
+        ]
+        for rel in files {
+            let url = workspace.appendingPathComponent(rel)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try writeTestFile(url, contents: "fixture")
+            _ = try idStore.registerFile(at: url)
+        }
+
+        let unified = UnifiedSearch(database: db)
+        let backfilled = unified.entityIndexer.backfillMissing(limit: 100)
+        #expect(backfilled == files.count)
+
+        // Query rewriter extracts month & category intent from natural language.
+        let rw = QueryRewriter.rewrite("that march 2026 gst return pdf")
+        #expect(rw.kindFilter == "pdf")
+        #expect(rw.monthFilter == "2026-03")
+        #expect(rw.categoryHint == DocumentCategory.taxReturn.rawValue)
+
+        // Concept query "my bank proof" finds HDFC cancelled cheque (neither word is in filename!).
+        let bankHits = try await unified.search(query: "my bank proof").hits
+        #expect(bankHits.first?.fileName == "ShivamBhotika_HDFC_CancelledCheque.jpeg")
+
+        // Concept query "my kyc docs" surfaces ID proofs.
+        let kycHits = try await unified.search(query: "my kyc docs").hits
+        #expect(kycHits.contains { $0.fileName == "ShivamBhotika_Aadhar.pdf" })
+        #expect(kycHits.contains { $0.fileName == "ShivamBhotika_DriversLicense.pdf" })
+
+        // Concept query "tax filing" finds GSTR3B.
+        let taxHits = try await unified.search(query: "tax filing").hits
+        #expect(taxHits.first?.fileName == "GSTR3B_19AEHPB7641D1ZP_032026.pdf")
+
+        // Concept query "password recovery" finds 1Password Emergency Kit.
+        let pwHits = try await unified.search(query: "password recovery").hits
+        #expect(pwHits.first?.fileName == "1Password Emergency Kit A3-7W5W8J-wispr.pdf")
+    }
+
+    @Test("Phase B+C: cosine similarity gate & personal memory boost work deterministically")
+    func vectorGateAndPersonalMemory() async throws {
+        // Cosine gate: identical = 1.0, orthogonal = 0.0
+        #expect(SemanticVectorEngine.cosineSimilarity([10, 0, 10], [10, 0, 10]) > 0.99)
+        #expect(abs(SemanticVectorEngine.cosineSimilarity([10, 0, 0], [0, 10, 0])) < 0.001)
+
+        // Personal memory boosts opened file for matching query tokens
+        let db = try BrainDatabase.inMemory()
+        let workspace = FileManager.default.temporaryDirectory.appendingPathComponent("dowse-mem-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: workspace) }
+
+        let idStore = FileIdentityStore(database: db)
+        let f1 = workspace.appendingPathComponent("Documents/Resume_A.pdf")
+        let f2 = workspace.appendingPathComponent("Documents/Resume_B.pdf")
+        try FileManager.default.createDirectory(at: f1.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try writeTestFile(f1, contents: "a")
+        try writeTestFile(f2, contents: "b")
+        let r1 = try idStore.registerFile(at: f1)
+        let r2 = try idStore.registerFile(at: f2)
+
+        let memory = PersonalMemoryStore(database: db)
+        memory.record(query: "resume", fileID: r2.id, action: .open)
+        let boosts = memory.boosts(for: ["resume"], candidateIDs: [r1.id, r2.id])
+        #expect((boosts[r2.id] ?? 0) > (boosts[r1.id] ?? 0))
+    }
 }
