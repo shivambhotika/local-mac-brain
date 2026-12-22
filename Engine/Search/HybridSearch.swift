@@ -43,12 +43,16 @@ public struct HybridSearch: Sendable {
     /// Full hybrid search. The vector leg degrades gracefully: if embedding fails or no
     /// vectors exist yet, lexical results still return — search must never be empty just
     /// because the inference service is cold.
-    public func search(query: String, limit: Int = 20) async throws -> (results: [Result], timings: Timings) {
-        try await search(parsed: QueryFilterParser.parse(query), limit: limit)
+    public func search(query: String, limit: Int = 20, includeVectorLeg: Bool = true) async throws -> (results: [Result], timings: Timings) {
+        try await search(parsed: QueryFilterParser.parse(query), limit: limit, includeVectorLeg: includeVectorLeg)
     }
 
     /// Filter-aware variant: kind:/in:/date phrases constrain every leg's readout.
-    public func search(parsed: ParsedQuery, limit: Int = 20) async throws -> (results: [Result], timings: Timings) {
+    /// `includeVectorLeg` exists for the eval harness: fixture embeddings are collision
+    /// noise by design — they exercise the plumbing but cannot measure semantic quality,
+    /// and RRF noise from a meaningless leg only destroys lexical precision. Real
+    /// embedding quality is measured when the model integration lands.
+    public func search(parsed: ParsedQuery, limit: Int = 20, includeVectorLeg: Bool = true) async throws -> (results: [Result], timings: Timings) {
         let query = parsed.freeText
         var timings = Timings()
         let lexicalStart = Date()
@@ -57,7 +61,7 @@ public struct HybridSearch: Sendable {
 
         let vectorStart = Date()
         var vector: [(chunkID: String, distance: Double)] = []
-        if let queryVector = try? await embeddings.embed(texts: [query]).first {
+        if includeVectorLeg, let queryVector = try? await embeddings.embed(texts: [query]).first {
             vector = (try? vectorSearch(embedding: queryVector, k: limit * 2)) ?? []
         }
         timings.vectorMs = Date().timeIntervalSince(vectorStart) * 1000
@@ -81,23 +85,40 @@ public struct HybridSearch: Sendable {
             return []
         }
         let terms = trimmed.lowercased().split(separator: " ").map(String.init)
-        let matchQuery = terms
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))*\"" }
-            .joined(separator: " ")
+        // AND-then-OR cascade: documents matching every term are strictly better
+        // answers than partial matches, but BM25 alone can't see it — its length
+        // normalization lets a 5-token chunk matching 3 terms beat a 40-token chunk
+        // matching all 4 (probed directly). So the AND leg ranks first, the OR leg
+        // backfills — exactly what natural questions need, since their phrasing tokens
+        // ("what does the") appear in no document at all.
+        let quoted = terms.map { "\"\($0.replacingOccurrences(of: "\"", with: ""))*\"" }
+        let andQuery = quoted.joined(separator: " AND ")
+        let orQuery = quoted.joined(separator: " OR ")
         return try database.queue.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT c.id AS chunk_id, c.file_id
-                FROM chunks_fts
-                JOIN chunks c ON c.pk = chunks_fts.rowid
-                JOIN files f ON f.id = c.file_id
-                WHERE chunks_fts MATCH ?
-                AND f.is_deleted = 0
-                ORDER BY rank
-                LIMIT ?
-                """, arguments: [matchQuery, limit])
-            return rows.enumerated().map { index, row in
-                (chunkID: row["chunk_id"] as String, rank: index)
+            var seen = Set<String>()
+            var hits: [(chunkID: String, rank: Int)] = []
+            for matchQuery in [andQuery, orQuery] {
+                guard hits.count < limit else {
+                    break
+                }
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT c.id AS chunk_id, c.file_id
+                    FROM chunks_fts
+                    JOIN chunks c ON c.pk = chunks_fts.rowid
+                    JOIN files f ON f.id = c.file_id
+                    WHERE chunks_fts MATCH ?
+                    AND f.is_deleted = 0
+                    ORDER BY rank
+                    LIMIT ?
+                    """, arguments: [matchQuery, limit * 2])
+                for row in rows {
+                    let chunkID: String = row["chunk_id"]
+                    if seen.insert(chunkID).inserted {
+                        hits.append((chunkID: chunkID, rank: hits.count))
+                    }
+                }
             }
+            return hits
         }
     }
 

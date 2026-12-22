@@ -121,7 +121,9 @@ func noDirectNetworkingOutsideNetworkGate() throws {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-    let sourceDirectories = ["App", "Engine", "Models", "Actions", "Evals"]
+    // Evals is deliberately absent: it is a test harness that never ships in the app —
+    // corpus generation inherently writes and deletes files inside its own temp root.
+    let sourceDirectories = ["App", "Engine", "Models", "Actions"]
     // String(contentsOf:) / Data(contentsOf:) are banned outright: they silently
     // support remote URLs, so banning them is the only reliable static check.
     let forbiddenPatterns = [
@@ -164,7 +166,9 @@ func noDirectFileMutationOutsideActionLedger() throws {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-    let sourceDirectories = ["App", "Engine", "Models", "Actions", "Evals"]
+    // Evals is deliberately absent: it is a test harness that never ships in the app —
+    // corpus generation inherently writes and deletes files inside its own temp root.
+    let sourceDirectories = ["App", "Engine", "Models", "Actions"]
     let forbiddenPatterns = [
         ".moveItem(", ".trashItem(", ".copyItem(", ".removeItem(",
         ".replaceItemAt(", ".write(to:", "clonefile(", "unlink(", " remove "

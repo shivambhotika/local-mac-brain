@@ -1,6 +1,8 @@
 import Foundation
 import PDFKit
 import AppKit
+import ImageIO
+import UniformTypeIdentifiers
 
 /// Validates, previews and executes chore plans. Execution is deterministic code
 /// through ActionLedger — moves and renames use executeMoves, creations write to a
@@ -250,18 +252,25 @@ public final class ChoreExecutor: @unchecked Sendable {
     }
 
     static func convertImage(at file: URL, to format: ImageConversionFormat, output: URL) throws {
-        guard let image = NSImage(contentsOf: file), let tiff = image.tiffRepresentation, let rep = NSBitmapImageRep(data: tiff) else {
+        guard let source = CGImageSourceCreateWithURL(file as CFURL, nil),
+              let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil) else {
             throw ValidationError.wrongFileType(file.lastPathComponent, expected: "readable image")
         }
-        let type: NSBitmapImageRep.FileType = switch format {
+        let utType: UTType = switch format {
         case .png: .png
         case .jpeg: .jpeg
-        case .heic: .png  // HEIC encoding isn't in NSBitmapImageRep; PNG is the honest fallback
+        case .heic: .heic
         }
-        guard let data = rep.representation(using: type, properties: [.compressionFactor: 0.9]) else {
+        // Hardware-accelerated ImageIO destination supports native Apple Silicon HEIC,
+        // PNG, and JPEG encoding without falling back to an unintended format.
+        guard let destination = CGImageDestinationCreateWithURL(output as CFURL, utType.identifier as CFString, 1, nil) else {
             throw ValidationError.nothingChanges
         }
-        try data.write(to: output, options: .atomic)
+        let options: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: 0.9]
+        CGImageDestinationAddImage(destination, cgImage, options as CFDictionary)
+        guard CGImageDestinationFinalize(destination) else {
+            throw ValidationError.nothingChanges
+        }
     }
 
     static func compressImage(at file: URL, qualityPercent: Int, output: URL) throws {

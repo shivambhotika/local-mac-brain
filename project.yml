@@ -52,8 +52,8 @@ targets:
         CFBundleName: Dowse
         CFBundleDisplayName: Dowse
         CFBundleIdentifier: com.dowsemac.Dowse
-        CFBundleShortVersionString: "0.2.0"
-        CFBundleVersion: "2"
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "10"
         LSMinimumSystemVersion: "15.0"
         LSUIElement: true
         NSPrincipalClass: NSApplication

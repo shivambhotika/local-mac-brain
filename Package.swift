@@ -8,6 +8,7 @@ let package = Package(
     ],
     products: [
         .executable(name: "App", targets: ["App"]),
+        .executable(name: "dowse-mcp", targets: ["DowseMCP"]),
         .library(name: "Engine", targets: ["Engine"]),
         .library(name: "Models", targets: ["Models"]),
         .library(name: "Actions", targets: ["Actions"]),
@@ -24,6 +25,14 @@ let package = Package(
             name: "App",
             dependencies: ["Engine", "Models", "Actions", "AppUI", "DesignSystem"],
             path: "App"
+        ),
+        .executableTarget(
+            name: "DowseMCP",
+            dependencies: [
+                "Engine",
+                .product(name: "GRDB", package: "grdb-vector")
+            ],
+            path: "DowseMCP"
         ),
         .target(
             name: "Engine",
@@ -65,6 +74,7 @@ let package = Package(
             name: "EngineTests",
             dependencies: [
                 "Engine",
+                "Evals",
                 .product(name: "GRDB", package: "grdb-vector")
             ],
             path: "Tests/EngineTests"

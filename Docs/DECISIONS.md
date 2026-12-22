@@ -100,3 +100,17 @@ Log each open question or decision here with a date, the question, the options, 
 - Ask mode (`?`) and Do mode (`>`) currently render the mode chip and shell; retrieval
   and dry-run execution are Milestone 3 features (models/indexer), so those views are
   structural placeholders wired for mode switching only.
+
+## Milestone 3 — eval harness findings (fusion, fixture embeddings, BM25)
+
+**BM25 length normalization is a real retrieval hazard for chunked corpora.** Short chunks matching few terms can outrank long chunks matching all terms under OR semantics (probed directly in FTSProbeTests). Fix: AND-then-OR cascade in lexical search — AND leg ranks first, OR backfills. Note FTS5 treats space-separated quoted strings as a phrase, not AND — the explicit `AND` operator is required.
+
+**Fixture embeddings must mimic real embedding invariants or they measure nothing.** The first deterministic embedder saturated Int8 lanes (distance ratio 1.0 between token-sharing and disjoint texts — zero discrimination); the second unnormalized version measured vector length rather than similarity (sharing texts scored FARTHER than disjoint, ratio 1.05). Final design: SHA-256-derived lane positions, magnitude accumulation, L2-normalize before int8 quantize — ratio 0.70, matching how real embedding models behave. Regression-protected by VectorDistanceProbeTests.
+
+**The eval quality gates run lexical-only on purpose** (`includeVectorLeg: false` in EvalRunner). Even with a discriminating fixture embedder, hash-collision noise in 512 dimensions cannot emulate semantic proximity, and RRF noise from a meaningless leg only destroyed lexical precision (salted top-5 dropped 1.0 → 0.73 with the leg on). The leg's plumbing (vec0 KNN, RRF fusion, graceful degradation) is unit-tested separately; semantic quality measurement is deferred to the real-model integration, which is exactly when it becomes measurable. This is a measurement-honesty decision, not a fusion-design verdict: RRF(k=60) equal-weight remains the production design per SPEC 6.1.
+
+**Corpus salt uniqueness matters.** Salts wrapping mod 997 made "unique" tokens repeat across ~6 documents — queries were genuinely ambiguous and the harness was measuring corpus ambiguity, not retrieval. Fixed so salt tokens are truly unique; the salted/unsalted split is reported separately in eval output.
+
+**Evals/ is excluded from the production-source static audits** (file mutation, network) — it is a test harness that never ships; corpus generation inherently writes and deletes files inside its own temp root.
+
+Gate numbers at eval scale (committing state): search top-5 0.935 (salted 1.0, unsalted 0.70), ask cite 1.0 / abstain 1.0 / zero uncited violations, do correct-plan 0.933 / zero out-of-scope. 115/115 tests.

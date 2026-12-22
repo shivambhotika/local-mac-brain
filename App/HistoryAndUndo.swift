@@ -185,27 +185,45 @@ struct UndoSheetContainer: View {
 
 /// First-run presentation: shown once, recorded in the settings table.
 struct FirstRunContainer: View {
-    let state: DowseAppState
+    @ObservedObject var state: DowseAppState
     let onFinish: () -> Void
 
     @State private var step = 1
     @State private var folders: [FirstRunFolder] = [
-        FirstRunFolder(name: "Downloads", path: "~/Downloads", fileCountText: "—", estimateText: "—"),
-        FirstRunFolder(name: "Desktop", path: "~/Desktop", fileCountText: "—", estimateText: "—"),
-        FirstRunFolder(name: "Documents", path: "~/Documents", fileCountText: "—", estimateText: "—")
+        FirstRunFolder(name: "Downloads", path: "~/Downloads", fileCountText: "Recommended", estimateText: "Ready"),
+        FirstRunFolder(name: "Desktop", path: "~/Desktop", fileCountText: "Recommended", estimateText: "Ready"),
+        FirstRunFolder(name: "Documents", path: "~/Documents", fileCountText: "Recommended", estimateText: "Ready")
     ]
-    @State private var semantic = false
+    @State private var semantic = true
+    @State private var hotkeyConflict: String?
 
     var body: some View {
         FirstRunView(
             step: $step,
             folders: $folders,
             semanticSearchEnabled: $semantic,
-            hotkeyDisplay: "⌥Space",
-            hotkeyConflict: nil,
-            onAddFolder: {},
-            onStart: { step = 3 },
-            onChangeHotkey: {},
+            hotkeyDisplay: hotkeyConflict == nil ? "⌥Space" : "⌃⌥Space",
+            hotkeyConflict: hotkeyConflict,
+            onAddFolder: {
+                state.promptAddWatchedFolder()
+                folders = state.storedFolders.map {
+                    FirstRunFolder(name: $0.name, path: $0.path.replacingOccurrences(of: NSHomeDirectory(), with: "~"), fileCountText: "Selected", estimateText: "On-device")
+                }
+            },
+            onStart: {
+                if let manager = AppServices.hotkeyManager, manager.register(.optionSpace) == .conflict {
+                    hotkeyConflict = "⌥Space is already in use; fell back to ⌃⌥Space."
+                    _ = manager.register(.controlOptionSpace)
+                }
+                state.rescanAllWatchedFolders()
+                step = 3
+            },
+            onChangeHotkey: {
+                if let manager = AppServices.hotkeyManager {
+                    _ = manager.register(.controlOptionSpace)
+                    hotkeyConflict = nil
+                }
+            },
             onFinish: {
                 try? state.database.setSetting("1", forKey: "hasCompletedFirstRun")
                 onFinish()

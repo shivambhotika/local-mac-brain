@@ -90,7 +90,7 @@ public struct RuleBasedChorePlanner: ChorePlanning {
     }
 
     private func parseCompress(_ text: String, files: [URL]) -> ChorePlan? {
-        guard text.contains("compress") || text.contains("shrink") || text.contains("reduce size") || text.contains("make smaller") else {
+        guard text.contains("compress") || text.contains("shrink") || text.contains("reduce size") || text.contains("reduce the size") || text.contains("make smaller") else {
             return nil
         }
         let images = files.filter { ["png", "jpg", "jpeg", "heic"].contains($0.pathExtension.lowercased()) }

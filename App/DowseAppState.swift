@@ -1,18 +1,42 @@
 import SwiftUI
+import AppKit
 import Engine
 import AppUI
 import DesignSystem
 
 /// Shared app state: owns the engine objects and bridges them to the UI.
-/// Everything is local: the database lives in Application Support, the network
-/// gate enforces the persisted kill switch from the settings table.
+/// Everything runs locally on Apple Silicon: SQLite + FTS5 + sqlite-vec live in
+/// Application Support, embeddings use Apple's NaturalLanguage framework,
+/// answering/planning use Apple Foundation Models (macOS 26+) with grounded
+/// local fallbacks, and NetworkGate enforces the persisted kill switch.
 @MainActor
 public final class DowseAppState: ObservableObject {
     @Published var query = ""
     @Published var selection = 0
     @Published var results: [FileSearchResult] = []
-    @Published var statusText = "0 files"
+    @Published var hybridResults: [HybridSearch.Result] = []
+    @Published var activeTokens: [FilterToken] = []
+    @Published var statusText = "0 files · offline"
+    @Published var indexingProgressText = "Idle"
     @Published var searchableCount = 0
+    @Published var reclaimableText = ""
+    @Published var toastMessage: String?
+
+    // Preview / Ask / Do state
+    @Published var showPreview = false
+    @Published var askIsLoading = false
+    @Published var askResponse: AskResponse?
+    @Published var doPlan: ChorePlan?
+    @Published var doPreview: ChorePreview?
+    @Published var doError: String?
+    @Published var doIsRunning = false
+    @Published var lastBatchID: UUID?
+
+    // Folders
+    @Published var storedFolders: [StoredWatchedFolder] = []
+    @Published var watchedFolders: [WatchedFolder] = []
+
+    // Network
     @Published var networkEnabled = true {
         didSet {
             Task {
@@ -24,15 +48,23 @@ public final class DowseAppState: ObservableObject {
 
     public let database: BrainDatabase
     public let ledger: ActionLedger
+    public let bookmarkStore: FolderBookmarkStore
     let searchEngine: SearchEngine
     let hybridSearch: HybridSearch
+    let askEngine: AskEngine
+    let chorePlanner: any ChorePlanning
+    let choreExecutor: ChoreExecutor
     let coordinator: IndexingCoordinator
     let embeddings: any EmbeddingProvider
+    let inferenceRuntime: InferenceRuntime
     var networkGate: NetworkGate?
-    @Published var hybridResults: [HybridSearch.Result] = []
 
-    /// - Parameter storageRoot: where the database and snapshots live. Pass a temporary
-    ///   folder in fixture capture mode so real user data is never touched.
+    public var askTierLabel: String {
+        AppleFoundationModelsSupport.isAvailable
+            ? "Apple Intelligence · On-Device"
+            : "Local Cited Extraction · On-Device"
+    }
+
     public init(storageRoot: URL? = nil) throws {
         let folder: URL
         if let storageRoot {
@@ -45,15 +77,23 @@ public final class DowseAppState: ObservableObject {
         let database = try BrainDatabase(path: folder.appendingPathComponent("dowse.sqlite").path)
         self.database = database
         self.ledger = ActionLedger(database: database, snapshotRoot: folder.appendingPathComponent("snapshots", isDirectory: true))
+        self.bookmarkStore = FolderBookmarkStore(database: database)
         self.searchEngine = SearchEngine(database: database)
-        // The deterministic provider stands in until the XPC inference service ships
-        // its EmbeddingGemma adapter — same protocol, honest degradation: with no
-        // vectors embedded, hybrid search is lexical-only anyway.
-        let embeddings = DeterministicEmbeddingProvider()
+        let embeddings = AppleNaturalLanguageEmbeddingProvider()
         self.embeddings = embeddings
         self.hybridSearch = HybridSearch(database: database, embeddings: embeddings)
+        self.askEngine = AskEngine(answerer: NativeAnswerGenerator())
+        self.chorePlanner = NativeChorePlanner()
+        self.choreExecutor = ChoreExecutor(ledger: ledger)
+        self.inferenceRuntime = InferenceRuntime(idleTimeout: 120)
+
         let identityStore = FileIdentityStore(database: database)
-        let coordinator = IndexingCoordinator(database: database, identityStore: identityStore, throttleProbe: .system(), exclusions: .defaults)
+        let coordinator = IndexingCoordinator(
+            database: database,
+            identityStore: identityStore,
+            throttleProbe: .system(),
+            exclusions: .defaults
+        )
         coordinator.installExtractionPipeline()
         coordinator.installEmbeddingPipeline(embeddings: embeddings)
         self.coordinator = coordinator
@@ -68,12 +108,67 @@ public final class DowseAppState: ObservableObject {
         )
         self.networkGate = gate
         self.networkEnabled = persistedEnabled
+
+        coordinator.onProgress { [weak self] progress in
+            Task { @MainActor in
+                guard let self else { return }
+                if let reason = progress.pauseReason {
+                    self.indexingProgressText = "Paused: \(reason)"
+                } else if progress.queued + progress.processing > 0 {
+                    self.indexingProgressText = "Indexing \(progress.queued + progress.processing) remaining"
+                } else {
+                    self.indexingProgressText = "Up to date"
+                }
+                self.refreshStatus()
+            }
+        }
+
         coordinator.start()
+        reloadFolders()
         refreshStatus()
     }
 
-    /// Scan or re-scan granted roots. No-ops cleanly when nothing is granted yet.
+    // MARK: - Folders
+
+    public func reloadFolders() {
+        let resolved = bookmarkStore.resolveWatchRoots()
+        storedFolders = resolved.map(\.folder)
+        watchedFolders = resolved.map { WatchedFolder(name: $0.folder.name, isUnplugged: !$0.isAccessible) }
+    }
+
+    public func promptAddWatchedFolder() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Watch Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            addWatchedFolder(url: url)
+        }
+    }
+
+    public func addWatchedFolder(url: URL) {
+        if let entry = try? bookmarkStore.addFolder(url: url) {
+            reloadFolders()
+            let root = FolderWatcher.WatchRoot(id: entry.id, path: entry.path)
+            scanRoots([root])
+            showToast("Watching \(entry.name)")
+        }
+    }
+
+    public func removeWatchedFolder(id: String) {
+        try? bookmarkStore.removeFolder(id: id)
+        reloadFolders()
+    }
+
+    public func rescanAllWatchedFolders() {
+        let roots = bookmarkStore.resolveWatchRoots().filter(\.isAccessible).map(\.root)
+        scanRoots(roots)
+        showToast("Rescanning \(DesignSystem.countString(roots.count, singular: "folder"))…")
+    }
+
     public func scanRoots(_ roots: [FolderWatcher.WatchRoot]) {
+        guard !roots.isEmpty else { return }
         Task.detached(priority: .utility) { [coordinator] in
             _ = try? coordinator.scanRoots(roots)
         }
@@ -84,43 +179,156 @@ public final class DowseAppState: ObservableObject {
         statusText = "\(DesignSystem.countString(searchableCount, singular: "file")) · offline"
     }
 
-    /// Per-keystroke search: hybrid over chunks when the index has content, lexical
-    /// file-name search always (cold-start exact matches must appear even mid-indexing).
-    /// Errors leave the previous results in place — rows never jump.
-    public func search() {
-        guard !query.isEmpty, !query.hasPrefix("?"), !query.hasPrefix(">") else {
-            results = []
-            hybridResults = []
-            return
-        }
-        results = (try? searchEngine.search(query: query, limit: 24)) ?? results
-        let currentQuery = query
+    public func preWarmInference() {
+        inferenceRuntime.preWarm()
+    }
+
+    public func showToast(_ message: String) {
+        toastMessage = message
         Task {
-            if let hybrid = try? await hybridSearch.search(query: currentQuery, limit: 12).results, !hybrid.isEmpty, currentQuery == query {
-                await MainActor.run {
-                    if query == currentQuery {
-                        hybridResults = hybrid
-                    }
-                }
-            } else if currentQuery == query {
-                await MainActor.run {
-                    if query == currentQuery {
-                        hybridResults = []
-                    }
-                }
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if toastMessage == message {
+                toastMessage = nil
             }
         }
     }
 
-    /// What the `?` pane should show right now. The install prompt is a first-class
-    /// state, not an error — SPEC: everything works lexically without models.
-    public var askDegradedMessage: String? {
-        "Install the search model to ask questions"
+    // MARK: - Search / Ask / Do
+
+    public func search() {
+        selection = 0
+        askResponse = nil
+        doPreview = nil
+        doPlan = nil
+        doError = nil
+
+        guard !query.isEmpty else {
+            results = []
+            hybridResults = []
+            activeTokens = []
+            return
+        }
+        if query.hasPrefix("?") || query.hasPrefix(">") {
+            results = []
+            hybridResults = []
+            activeTokens = []
+            return
+        }
+
+        let parsed = QueryFilterParser.parse(query)
+        var tokens: [FilterToken] = []
+        if let kind = parsed.kindFilter { tokens.append(FilterToken(label: "Kind: \(kind.uppercased())")) }
+        if let folder = parsed.folderFilter { tokens.append(FilterToken(label: "In: \(folder)")) }
+        if parsed.modifiedAfter != nil { tokens.append(FilterToken(label: "Recent")) }
+        activeTokens = tokens
+
+        let lexicalQuery = parsed.freeText.isEmpty ? query : parsed.freeText
+        results = (try? searchEngine.search(query: lexicalQuery, limit: 24)) ?? results
+
+        let currentQuery = query
+        Task {
+            if let hybrid = try? await hybridSearch.search(parsed: parsed, limit: 16).results,
+               currentQuery == query {
+                self.hybridResults = hybrid
+            }
+        }
     }
 
-    /// `>` plans need a language model for parsing; neither tier ships in this build.
-    public var doDegradedMessage: String? {
-        "Install the search model to run chores"
+    public func runAsk() {
+        let question = String(query.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !question.isEmpty else { return }
+        inferenceRuntime.touch()
+        askIsLoading = true
+        askResponse = nil
+        let hybrid = hybridSearch
+        let engine = askEngine
+        Task {
+            let response = try? await engine.ask(question: question) { q in
+                let hits = (try? await hybrid.search(query: q, limit: 8).results) ?? []
+                return hits.map { hit in
+                    RetrievedChunk(
+                        chunkID: hit.chunkID,
+                        fileID: hit.fileID,
+                        fileName: hit.fileName,
+                        path: hit.path,
+                        text: hit.snippet,
+                        pageNumber: hit.pageNumber,
+                        mediaTimestampMs: hit.mediaTimestampMs,
+                        lineStart: hit.lineStart,
+                        lineEnd: hit.lineEnd
+                    )
+                }
+            }
+            self.askResponse = response ?? AskResponse(outcome: .abstained(closestFiles: []))
+            self.askIsLoading = false
+        }
+    }
+
+    public func buildChorePreview() {
+        let request = String(query.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !request.isEmpty else { return }
+        inferenceRuntime.touch()
+        doError = nil
+        doPreview = nil
+        doPlan = nil
+
+        // Candidate files: use current search matches if any, else recently modified indexed files.
+        let candidates: [URL]
+        if !hybridResults.isEmpty {
+            candidates = Array(Set(hybridResults.map(\.path))).prefix(25).map { URL(fileURLWithPath: $0) }
+        } else if !results.isEmpty {
+            candidates = results.prefix(25).map { URL(fileURLWithPath: $0.path) }
+        } else {
+            candidates = (try? searchEngine.search(query: "a", limit: 15))?.map { URL(fileURLWithPath: $0.path) } ?? []
+        }
+
+        let planner = chorePlanner
+        let executor = choreExecutor
+        Task {
+            do {
+                guard let plan = try await planner.plan(request: request, candidateFiles: candidates) else {
+                    self.doError = "I couldn't map that request to a safe chore yet."
+                    return
+                }
+                let preview = try executor.preview(plan)
+                self.doPlan = plan
+                self.doPreview = preview
+            } catch {
+                self.doError = "Preview failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    public func executeCurrentChore() {
+        guard let plan = doPlan else { return }
+        doIsRunning = true
+        let description = "Chore: \(plan.verb)"
+        do {
+            let batchID = try choreExecutor.execute(plan, intentDescription: description)
+            lastBatchID = batchID
+            doPreview = nil
+            doPlan = nil
+            showToast("Done: \(plan.verb). Press ⌘Z to undo.")
+        } catch {
+            doError = "Chore failed: \(error.localizedDescription)"
+        }
+        doIsRunning = false
+    }
+
+    public func undoLastBatch() {
+        guard let batchID = lastBatchID else {
+            if let latest = try? ledger.recentBatches().first(where: { !$0.isReverted }),
+               let uuid = UUID(uuidString: latest.id) {
+                _ = try? ledger.undo(batchID: uuid)
+                showToast("Undid: \(latest.intentDescription)")
+                return
+            }
+            showToast("Nothing to undo.")
+            return
+        }
+        _ = try? ledger.undo(batchID: batchID)
+        lastBatchID = nil
+        showToast("Undid last batch.")
     }
 
     public func loadNetworkLog() {

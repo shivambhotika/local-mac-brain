@@ -25,6 +25,18 @@ public struct RetrievedChunk: Sendable, Equatable {
     public var mediaTimestampMs: Int?
     public var lineStart: Int?
     public var lineEnd: Int?
+
+    public init(chunkID: String, fileID: String, fileName: String, path: String, text: String, pageNumber: Int? = nil, mediaTimestampMs: Int? = nil, lineStart: Int? = nil, lineEnd: Int? = nil) {
+        self.chunkID = chunkID
+        self.fileID = fileID
+        self.fileName = fileName
+        self.path = path
+        self.text = text
+        self.pageNumber = pageNumber
+        self.mediaTimestampMs = mediaTimestampMs
+        self.lineStart = lineStart
+        self.lineEnd = lineEnd
+    }
 }
 
 public struct AskResponse: Sendable, Equatable {
@@ -60,6 +72,10 @@ public struct AskResponse: Sendable, Equatable {
     }
 
     public var outcome: Outcome
+
+    public init(outcome: Outcome) {
+        self.outcome = outcome
+    }
 }
 
 public struct AskEngine: Sendable {
@@ -89,6 +105,16 @@ public struct AskEngine: Sendable {
         // with the closest file names there were.
         if chunks.count < minimumChunks {
             return AskResponse(outcome: .abstained(closestFiles: []))
+        }
+
+        // Retrieval confidence as term coverage: if the question's significant terms
+        // are absent from the top chunks, retrieval found nothing real and the honest
+        // answer is abstention — no matter how confident a generation model might sound.
+        // This works independent of embedding quality, which matters while embeddings
+        // are fixture-grade.
+        let coverage = Self.termCoverage(question: question, chunks: Array(chunks.prefix(3)))
+        if coverage < 0.34 {
+            return AskResponse(outcome: .abstained(closestFiles: chunks.prefix(3).map(\.fileName)))
         }
 
         let rawOutput: String
@@ -127,6 +153,23 @@ public struct AskEngine: Sendable {
             )
         }
         return AskResponse(outcome: .answered(AskResponse.Answer(sentences: kept, sources: sources)))
+    }
+
+    /// Fraction of the question's significant terms appearing in the chunks. Terms are
+    /// alphanumeric words of 4+ letters minus a small stoplist — robust against the
+    /// question's phrasing rather than its exact tokens.
+    static func termCoverage(question: String, chunks: [RetrievedChunk]) -> Double {
+        let stopwords: Set<String> = ["what", "when", "where", "which", "does", "did", "were", "was", "are", "the", "and", "for", "with", "that", "this", "from", "have", "has", "about", "tell", "show", "find", "much", "many", "into", "there", "their"]
+        let terms = question.lowercased()
+            .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+            .map(String.init)
+            .filter { $0.count >= 4 && !stopwords.contains($0) }
+        guard !terms.isEmpty else {
+            return 1
+        }
+        let haystack = chunks.map(\.text).joined(separator: " ").lowercased()
+        let hits = terms.filter { haystack.contains($0) }.count
+        return Double(hits) / Double(terms.count)
     }
 
     /// Sentence splitting that respects citation brackets: [n] never ends a sentence.
