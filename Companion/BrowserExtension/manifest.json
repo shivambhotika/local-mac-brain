@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "Dowse Quick Capture",
+  "version": "1.0.0",
+  "description": "Save web pages, links, and selected text straight into your local Dowse Inbox — zero cloud.",
+  "permissions": ["activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1:7842/*", "http://localhost:7842/*"],
+  "action": {
+    "default_title": "Save to Dowse",
+    "default_popup": "popup.html"
+  }
+}

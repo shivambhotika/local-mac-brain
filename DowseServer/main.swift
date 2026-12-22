@@ -141,6 +141,62 @@ final class CompanionServer: @unchecked Sendable {
             return
         }
 
+        // Localhost Quick Capture endpoint for the Browser Extension (no cloud).
+        if method == "POST" && path == "/api/capture" {
+            let isLocalhost: Bool = {
+                if case .hostPort(let host, _) = connection.endpoint {
+                    let s = "\(host)"
+                    return s.contains("127.0.0.1") || s.contains("::1") || s.contains("localhost")
+                }
+                return false
+            }()
+            let token = headers["authorization"]?.replacingOccurrences(of: "Bearer ", with: "")
+            guard isLocalhost || (token.map { isTokenValid($0) } ?? false) else {
+                sendJSON(connection, status: "401 Unauthorized", object: ["error": "Localhost or pairing required"])
+                return
+            }
+            guard let jsonData = bodyString.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+                sendJSON(connection, status: "400 Bad Request", object: ["error": "Invalid JSON"])
+                return
+            }
+            let rawTitle = ((obj["title"] as? String) ?? "Web Clip").trimmingCharacters(in: .whitespacesAndNewlines)
+            let urlStr = (obj["url"] as? String) ?? ""
+            let noteText = (obj["text"] as? String) ?? ""
+            let safeStem = rawTitle
+                .replacingOccurrences(of: "/", with: "-")
+                .replacingOccurrences(of: ":", with: "-")
+                .prefix(60)
+            let stamp = Int(Date().timeIntervalSince1970)
+            let fileName = "\(safeStem.isEmpty ? "Clip" : String(safeStem))-\(stamp).md"
+            let inboxDir = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Documents/Dowse Inbox", isDirectory: true)
+            do {
+                try FileManager.default.createDirectory(at: inboxDir, withIntermediateDirectories: true)
+                let fileURL = inboxDir.appendingPathComponent(fileName)
+                let markdown = """
+                # \(rawTitle)
+
+                \(urlStr.isEmpty ? "" : "Source: \(urlStr)\n")Captured: \(ISO8601DateFormatter().string(from: Date()))
+
+                \(noteText)
+                """
+                try Data(markdown.utf8).write(to: fileURL, options: .atomic)
+                let idStore = FileIdentityStore(database: database)
+                let record = try idStore.registerFile(at: fileURL)
+                let now = Date().timeIntervalSince1970
+                try database.write { db in
+                    try db.execute(sql: """
+                        INSERT INTO chunks (id, file_id, chunk_index, text_content, token_count, created_at)
+                        VALUES (?, ?, 0, ?, ?, ?)
+                        """, arguments: [UUID().uuidString, record.id, markdown, max(1, markdown.split(separator: " ").count), now])
+                }
+                sendJSON(connection, object: ["ok": true, "fileName": fileName, "path": fileURL.path])
+            } catch {
+                sendJSON(connection, status: "500 Internal Server Error", object: ["error": error.localizedDescription])
+            }
+            return
+        }
+
         if method == "POST" && path == "/api/pair" {
             guard let jsonData = bodyString.data(using: .utf8),
                   let obj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],

@@ -322,15 +322,22 @@ struct LiveCleanupView: View {
     }
 }
 
-// MARK: - Library & Screenshots Browser
+// MARK: - Library, Smart Spaces & Visual Masonry Grid
 
 struct LibraryBrowserView: View {
     @ObservedObject var state: DowseAppState
     @State private var searchText = ""
-    @State private var filter = "All"
+    @State private var spaces: [SmartSpace] = SmartSpace.builtIns
+    @State private var selectedSpaceID = "all"
+    @State private var viewMode: ViewMode = .grid
     @State private var items: [LibraryItem] = []
     @State private var selectedItem: LibraryItem?
     @State private var copiedToast = false
+
+    enum ViewMode: String, CaseIterable {
+        case grid = "Grid"
+        case list = "List"
+    }
 
     struct LibraryItem: Identifiable, Equatable {
         let id: String
@@ -342,60 +349,107 @@ struct LibraryBrowserView: View {
         let previewText: String?
     }
 
-    private let filters = ["All", "Screenshots", "PDFs", "Images", "Code", "Docs"]
-
     var body: some View {
         VStack(spacing: 0) {
+            // Header
             HStack(spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Library")
                         .font(DesignSystem.windowTitleFont)
-                    Text("\(DesignSystem.countString(items.count, singular: "file")) indexed")
+                    Text("\(DesignSystem.countString(items.count, singular: "file")) in \(spaces.first(where: { $0.id == selectedSpaceID })?.name ?? "Library")")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
-                Picker("Filter", selection: $filter) {
-                    ForEach(filters, id: \.self) { Text($0).tag($0) }
+                TextField("Search text, filename, color:blue…", text: $searchText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 240)
+                Picker("View", selection: $viewMode) {
+                    Image(systemName: "square.grid.2x2").tag(ViewMode.grid)
+                    Image(systemName: "list.bullet").tag(ViewMode.list)
                 }
                 .pickerStyle(.segmented)
-                .frame(maxWidth: 420)
-                TextField("Filter files…", text: $searchText)
-                    .textFieldStyle(.roundedBorder)
-                    .frame(width: 180)
+                .frame(width: 76)
             }
             .padding(.horizontal, 20)
-            .padding(.vertical, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 8)
+
+            // Smart Spaces strip (mymind-inspired dynamic collections)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(spaces) { space in
+                        let active = selectedSpaceID == space.id
+                        Button {
+                            selectedSpaceID = space.id
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: space.icon)
+                                    .font(.system(size: 11))
+                                Text(space.name)
+                                    .font(.system(size: 12, weight: active ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
+                            .background(active ? DesignSystem.ore.opacity(0.18) : Color.primary.opacity(0.04))
+                            .foregroundStyle(active ? DesignSystem.accentText : .secondary)
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().strokeBorder(active ? DesignSystem.ore.opacity(0.45) : DesignSystem.hairline, lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 20)
+                .padding(.bottom, 10)
+            }
 
             Divider().overlay(DesignSystem.hairline)
 
             HSplitView {
-                List(items, selection: Binding(
-                    get: { selectedItem?.id },
-                    set: { id in selectedItem = items.first { $0.id == id } }
-                )) { item in
-                    let visual = FileKindVisuals.iconAndTint(for: item.fileName)
-                    HStack(spacing: 10) {
-                        Image(systemName: visual.icon)
-                            .foregroundStyle(visual.tint)
-                            .frame(width: 20)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.fileName)
-                                .font(.system(size: 13, weight: .medium))
-                                .lineLimit(1)
-                            Text(item.previewText ?? (item.path as NSString).deletingLastPathComponent.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
-                                .font(.system(size: 11))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
+                Group {
+                    if viewMode == .grid {
+                        ScrollView {
+                            LazyVGrid(columns: [GridItem(.adaptive(minimum: 156, maximum: 220), spacing: 12)], spacing: 12) {
+                                ForEach(items) { item in
+                                    LibraryCardView(item: item, isSelected: selectedItem?.id == item.id)
+                                        .onTapGesture { selectedItem = item }
+                                        .onTapGesture(count: 2) { NSWorkspace.shared.open(URL(fileURLWithPath: item.path)) }
+                                }
+                            }
+                            .padding(14)
                         }
-                        Spacer()
-                        Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
-                            .font(DesignSystem.monoFont)
-                            .foregroundStyle(.tertiary)
+                    } else {
+                        List(items, selection: Binding(
+                            get: { selectedItem?.id },
+                            set: { id in selectedItem = items.first { $0.id == id } }
+                        )) { item in
+                            let visual = FileKindVisuals.iconAndTint(for: item.fileName)
+                            HStack(spacing: 10) {
+                                Image(systemName: visual.icon)
+                                    .foregroundStyle(visual.tint)
+                                    .frame(width: 20)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(item.fileName)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .lineLimit(1)
+                                    Text(item.previewText ?? (item.path as NSString).deletingLastPathComponent.replacingOccurrences(of: NSHomeDirectory(), with: "~"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                                    .font(DesignSystem.monoFont)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .tag(item.id)
+                        }
+                        .listStyle(.inset)
                     }
-                    .tag(item.id)
                 }
-                .frame(minWidth: 320)
+                .frame(minWidth: 360)
 
                 if let selected = selectedItem {
                     VStack(spacing: 0) {
@@ -427,8 +481,11 @@ struct LibraryBrowserView: View {
             }
         }
         .background(DesignSystem.canvas)
-        .onAppear(perform: reload)
-        .onChange(of: filter) { _, _ in reload() }
+        .onAppear {
+            spaces = SmartSpaceStore.all(database: state.database)
+            reload()
+        }
+        .onChange(of: selectedSpaceID) { _, _ in reload() }
         .onChange(of: searchText) { _, _ in reload() }
         .onChange(of: state.searchableCount) { _, _ in reload() }
         .onChange(of: selectedItem?.id) { _, _ in copiedToast = false }
@@ -449,7 +506,7 @@ struct LibraryBrowserView: View {
     }
 
     private func reload() {
-        let currentFilter = filter
+        let activeSpace = spaces.first(where: { $0.id == selectedSpaceID }) ?? SmartSpace.builtIns[0]
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let loaded: [LibraryItem] = (try? state.database.queue.read { db in
             let rows = try Row.fetchAll(db, sql: """
@@ -458,25 +515,18 @@ struct LibraryBrowserView: View {
                 FROM files f
                 WHERE f.is_deleted = 0
                 ORDER BY f.modified_at DESC
-                LIMIT 300
+                LIMIT 360
                 """)
             return rows.compactMap { row in
                 let name: String = row["file_name"]
                 let ext: String = (row["file_extension"] as String?)?.lowercased() ?? ""
                 let preview: String? = row["preview_text"]
-                let lowerName = name.lowercased()
-                let matchesFilter: Bool = switch currentFilter {
-                case "Screenshots":
-                    lowerName.hasPrefix("screenshot ") || lowerName.hasPrefix("screen shot ") || lowerName.hasPrefix("cleanshot ")
-                case "PDFs": ext == "pdf"
-                case "Images": ["png", "jpg", "jpeg", "heic", "webp", "tiff", "gif"].contains(ext)
-                case "Code": ["swift", "py", "js", "ts", "tsx", "rs", "go", "c", "cpp", "json", "sql", "sh"].contains(ext)
-                case "Docs": ["md", "txt", "rtf", "doc", "docx", "pages", "csv"].contains(ext)
-                default: true
+                let modified: Double = row["modified_at"]
+                guard activeSpace.matches(fileName: name, ext: ext, previewText: preview, modifiedAt: modified) else {
+                    return nil
                 }
-                guard matchesFilter else { return nil }
                 if !query.isEmpty {
-                    let hitName = lowerName.contains(query)
+                    let hitName = name.lowercased().contains(query)
                     let hitText = preview?.lowercased().contains(query) ?? false
                     guard hitName || hitText else { return nil }
                 }
@@ -486,13 +536,86 @@ struct LibraryBrowserView: View {
                     path: row["current_path"],
                     ext: ext,
                     byteSize: row["byte_size"],
-                    modifiedAt: row["modified_at"],
-                    previewText: preview.map { String($0.prefix(240)) }
+                    modifiedAt: modified,
+                    previewText: preview.map { String($0.prefix(220)) }
                 )
             }
         }) ?? []
         items = loaded
         selectedItem = loaded.first(where: { $0.id == selectedItem?.id }) ?? loaded.first
+    }
+}
+
+/// Visual card for the Library masonry grid with lightweight on-demand thumbnailing.
+private struct LibraryCardView: View {
+    let item: LibraryBrowserView.LibraryItem
+    let isSelected: Bool
+    @State private var thumbnail: NSImage?
+
+    var body: some View {
+        let visual = FileKindVisuals.iconAndTint(for: item.fileName)
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color.primary.opacity(0.04))
+                    .frame(height: 108)
+                if let thumbnail {
+                    Image(nsImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 108)
+                        .clipped()
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                } else if let preview = item.previewText, !preview.isEmpty, ["md", "txt", "swift", "py", "json"].contains(item.ext) {
+                    Text(preview)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, maxHeight: 108, alignment: .topLeading)
+                        .clipped()
+                } else {
+                    Image(systemName: visual.icon)
+                        .font(.system(size: 28))
+                        .foregroundStyle(visual.tint.opacity(0.85))
+                }
+            }
+
+            Text(item.fileName)
+                .font(.system(size: 12, weight: .semibold))
+                .lineLimit(1)
+            HStack {
+                Text(FileKindVisuals.shortBadge(for: item.fileName) ?? item.ext.uppercased())
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(visual.tint)
+                Spacer()
+                Text(ByteCountFormatter.string(fromByteCount: item.byteSize, countStyle: .file))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(8)
+        .background(isSelected ? DesignSystem.rowSelected : Color.primary.opacity(0.025))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(isSelected ? DesignSystem.ore : DesignSystem.hairline, lineWidth: isSelected ? 1.5 : 1)
+        )
+        .task(id: item.path) {
+            guard ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"].contains(item.ext) else { return }
+            let path = item.path
+            let img: NSImage? = await Task.detached(priority: .utility) {
+                let url = URL(fileURLWithPath: path)
+                let opts: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceThumbnailMaxPixelSize: 320,
+                    kCGImageSourceCreateThumbnailWithTransform: true
+                ]
+                guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+                      let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }.value
+            self.thumbnail = img
+        }
     }
 }
 

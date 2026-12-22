@@ -49,10 +49,16 @@ public struct ImageOCRExtractor: FileExtractor {
         if visionError != nil && recognized.isEmpty {
             return []
         }
+        var segments: [TextSegment] = []
         let text = recognized.joined(separator: "\n")
-        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return []
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            segments.append(TextSegment(text: text))
         }
-        return [TextSegment(text: text)]
+        // Lightweight Vision classification + dominant color bucket for mymind/Fabric-style visual search.
+        let visual = VisualTagger.analyze(imageURL: url)
+        if !visual.summaryText.isEmpty {
+            segments.append(TextSegment(text: visual.summaryText))
+        }
+        return segments
     }
 }
