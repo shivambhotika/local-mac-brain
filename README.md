@@ -2,6 +2,10 @@
 
 A free, open-source, local-first macOS app built for **Apple Silicon** that finds anything on your Mac, answers questions with verified citations, keeps folders tidy, and runs file chores safely — all on-device with zero cloud and zero telemetry.
 
+## Native UI for Mac, iOS, and Android
+
+See the [design guide](Docs/DESIGN.md) for screen layouts, interaction states, accessibility, build instructions, and verification. The mobile apps live in [Companion](Companion/README.md) and run against a bundled sample library. Live Mac pairing and sync are pending. Downloadable preview builds in this local checkout are under `outputs/dowse-native-ui/`.
+
 ## What's built (v1.0 — Apple Silicon Mac app)
 
 - **Native Apple Silicon AI & Media**
@@ -53,6 +57,8 @@ open ~/Developer/Dowse-Release/Dowse.app
 ```
 
 ## Verification snapshot
+
+See the [native UI verification record](Docs/DESIGN.md#6-verification-and-open-checks) for the targeted run and outstanding audits. The figures below come from the earlier Mac v1.0 baseline.
 
 - **120 / 120** Swift Testing tests pass on Apple M4 (`arm64`, macOS 26.5.2, Swift 6.3.3).
 - **Hybrid search latency gate (isolated):** `p50 = 33.98 ms`, `p95 = 36.30 ms` (budgets: `< 35 ms` / `< 100 ms`).

@@ -6,3 +6,5 @@ xcuserdata/
 *.xcodeproj
 .DS_Store
 .devin/config.local.json
+# Local native UI preview packages
+/outputs/dowse-native-ui/
