@@ -24,6 +24,9 @@ struct DowseSettingsView: View {
             MCPSettingsTab(state: state)
                 .tabItem { Label("Agents", systemImage: "terminal") }
 
+            PhoneTailscaleSettingsTab()
+                .tabItem { Label("Phone", systemImage: "iphone") }
+
             StorageSettingsTab(state: state)
                 .tabItem { Label("Storage", systemImage: "internaldrive") }
 
@@ -129,13 +132,14 @@ private struct MCPSettingsTab: View {
     @ObservedObject var state: DowseAppState
     @State private var statusText: String?
     @State private var auditEntries: [MCPAuditEntry] = []
+    @State private var proposals: [MCPProposal] = []
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 2) {
                 Text("AI Agents (Local MCP)")
                     .font(DesignSystem.windowTitleFont)
-                Text("Read-only stdio MCP server for Claude Code, Cursor, and Codex. Zero network; all file text is tagged as untrusted data.")
+                Text("Read-only by default. Write tools only propose actions for you to approve here via Action Ledger.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
             }
@@ -158,13 +162,42 @@ private struct MCPSettingsTab: View {
                     statusText = "Copied MCP JSON config."
                 }
                 Spacer()
-                Button("Refresh Log") { auditEntries = MCPAuditLog.recent(database: state.database) }
+                Button("Refresh") { reload() }
             }
 
             if let statusText {
                 Text(statusText)
                     .font(.system(size: 12))
                     .foregroundStyle(statusText.hasPrefix("Failed") ? .red : .green)
+            }
+
+            if !proposals.isEmpty {
+                Text("Pending agent proposals (\(proposals.count))")
+                    .font(DesignSystem.sectionLabelFont)
+                    .foregroundStyle(DesignSystem.accentText)
+                ForEach(proposals) { proposal in
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(proposal.action.rawValue.uppercased()): \((proposal.sourcePath as NSString).lastPathComponent)")
+                                .font(.system(size: 12.5, weight: .semibold))
+                            Text(proposal.reason)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button("Dismiss") {
+                            MCPProposalStore.remove(database: state.database, id: proposal.id)
+                            reload()
+                        }
+                        Button("Approve") {
+                            approve(proposal)
+                        }
+                        .buttonStyle(DesignSystem.OreButtonStyle())
+                    }
+                    .padding(8)
+                    .background(DesignSystem.ore.opacity(0.08))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
             }
 
             Text("Recent agent calls")
@@ -182,7 +215,7 @@ private struct MCPSettingsTab: View {
                         Text(entry.tool)
                             .font(DesignSystem.monoFont)
                             .foregroundStyle(DesignSystem.accentText)
-                            .frame(width: 96, alignment: .leading)
+                            .frame(width: 104, alignment: .leading)
                         Text(entry.summary)
                             .font(.system(size: 12))
                             .lineLimit(1)
@@ -198,7 +231,155 @@ private struct MCPSettingsTab: View {
         }
         .padding(20)
         .background(DesignSystem.canvas)
-        .onAppear { auditEntries = MCPAuditLog.recent(database: state.database) }
+        .onAppear(perform: reload)
+    }
+
+    private func reload() {
+        auditEntries = MCPAuditLog.recent(database: state.database)
+        proposals = MCPProposalStore.all(database: state.database)
+    }
+
+    private func approve(_ proposal: MCPProposal) {
+        let src = URL(fileURLWithPath: proposal.sourcePath)
+        switch proposal.action {
+        case .trash:
+            _ = try? state.ledger.executeTrash([TrashPlan(source: src)], intentDescription: "Agent: Trash \(src.lastPathComponent)")
+        case .move:
+            if let destPath = proposal.destinationPath {
+                _ = try? state.ledger.executeMoves([MovePlan(source: src, destination: URL(fileURLWithPath: destPath))], intentDescription: "Agent: Move \(src.lastPathComponent)")
+            }
+        }
+        MCPProposalStore.remove(database: state.database, id: proposal.id)
+        statusText = "Approved \(proposal.action.rawValue) for \(src.lastPathComponent). Undo anytime in History."
+        reload()
+    }
+}
+
+/// Manages the companion `dowse-server` process for iOS, Android, and Phone Web App
+/// access over home Wi-Fi or Tailscale (off by default).
+@MainActor
+private final class CompanionServerController: ObservableObject {
+    @Published var isRunning = false
+    @Published var pairingCode = String(format: "%06d", Int.random(in: 100_000...999_999))
+    @Published var serverURL = "Not running"
+    @Published var errorText: String?
+    private var process: Process?
+
+    func toggle() {
+        if isRunning { stop() } else { start() }
+    }
+
+    func start() {
+        let sibling = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("dowse-server").path
+            ?? "/Applications/Dowse.app/Contents/MacOS/dowse-server"
+        guard FileManager.default.fileExists(atPath: sibling) else {
+            errorText = "dowse-server binary not found beside app."
+            return
+        }
+        pairingCode = String(format: "%06d", Int.random(in: 100_000...999_999))
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: sibling)
+        proc.arguments = ["--port", "7842", "--code", pairingCode]
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let url = obj["url"] as? String else { return }
+            Task { @MainActor in
+                self?.serverURL = url
+            }
+        }
+        do {
+            try proc.run()
+            self.process = proc
+            self.isRunning = true
+            self.errorText = nil
+        } catch {
+            self.errorText = error.localizedDescription
+        }
+    }
+
+    func stop() {
+        process?.terminate()
+        process = nil
+        isRunning = false
+        serverURL = "Not running"
+    }
+}
+
+private struct PhoneTailscaleSettingsTab: View {
+    @StateObject private var server = CompanionServerController()
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Phone & Tailscale Access")
+                        .font(DesignSystem.windowTitleFont)
+                    Text("Access your Mac's files on the go from iOS, Android, or any mobile browser over Wi-Fi or Tailscale.")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                if server.isRunning {
+                    Button("Stop Server") { server.stop() }
+                        .buttonStyle(.bordered)
+                } else {
+                    Button("Start Companion Server") { server.start() }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+
+            GroupBox {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        Text(server.isRunning ? "Running (read-only)" : "Off")
+                            .font(DesignSystem.monoFont)
+                            .foregroundStyle(server.isRunning ? .green : .secondary)
+                    }
+                    Divider()
+                    HStack {
+                        Text("Tailscale / Local URL")
+                        Spacer()
+                        Text(server.serverURL)
+                            .font(DesignSystem.monoFont)
+                            .textSelection(.enabled)
+                        if server.isRunning {
+                            Button("Copy") {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(server.serverURL, forType: .string)
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    Divider()
+                    HStack {
+                        Text("6-digit pairing code")
+                        Spacer()
+                        Text(server.isRunning ? server.pairingCode : "—")
+                            .font(.system(size: 16, weight: .bold, design: .monospaced))
+                            .foregroundStyle(DesignSystem.accentText)
+                            .textSelection(.enabled)
+                    }
+                }
+                .padding(8)
+            }
+
+            if let errorText = server.errorText {
+                Text(errorText).font(.system(size: 12)).foregroundStyle(.red)
+            }
+
+            Text("Leave your Mac awake and connected to Tailscale (`100.x.y.z:7842`) to search, ask cited questions, and download files from iOS or Android anywhere. Paired tokens expire after 30 days.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(20)
+        .background(DesignSystem.canvas)
     }
 }
 

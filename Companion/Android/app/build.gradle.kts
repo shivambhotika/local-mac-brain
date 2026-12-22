@@ -1,33 +1,27 @@
 plugins {
-    id("com.android.application") version "8.13.0"
-    id("org.jetbrains.kotlin.android") version "2.0.21"
-    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21"
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
 }
+
 android {
     namespace = "com.dowsemac.companion"
-    compileSdk = 36
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.dowsemac.companion"
-        minSdk = 28
-        targetSdk = 36
+        minSdk = 26
+        targetSdk = 35
         versionCode = 1
-        versionName = "1.1-ui"
+        versionName = "1.0.0"
     }
     buildFeatures { compose = true }
-    sourceSets.getByName("main").assets.srcDir("../../Fixtures")
-    compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_17
-        targetCompatibility = JavaVersion.VERSION_17
-    }
+    composeOptions { kotlinCompilerExtensionVersion = "1.5.14" }
     kotlinOptions { jvmTarget = "17" }
 }
-dependencies {
-    implementation("androidx.activity:activity-compose:1.9.3")
-    implementation("com.google.zxing:core:3.5.3")
-
-    implementation("androidx.compose.material3:material3:1.3.1")
-}
 
 dependencies {
-    implementation("androidx.compose.material:material-icons-core:1.7.5")
+    implementation(platform("androidx.compose:compose-bom:2024.06.00"))
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.ui:ui")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 }

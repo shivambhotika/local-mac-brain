@@ -334,7 +334,7 @@ public struct EvalRunner: Sendable {
 
         // Do gate: correct plan type plus zero out-of-scope file touches.
         let planner = RuleBasedChorePlanner()
-        let sampleFiles = try [URL](repeating: corpusRoot, count: 0)
+        let sampleFiles = [URL](repeating: corpusRoot, count: 0)
         _ = sampleFiles
         // Type-appropriate candidates: compress/convert need images, merge needs PDFs —
         // a correct parser rightly returns nil when offered only text files.
