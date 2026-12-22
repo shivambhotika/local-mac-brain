@@ -24,7 +24,13 @@ final class CompanionServer: @unchecked Sendable {
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "com.dowsemac.dowse.server", attributes: .concurrent)
 
-    private static let sessionsKey = "companionSessionsJSON"
+    private static let sessionsURL: URL = {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        let dir = support.appendingPathComponent("Dowse", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("sessions.json")
+    }()
+    private let sessionsLock = NSLock()
 
     init(database: BrainDatabase, port: UInt16, pairingCode: String) {
         self.database = database
@@ -323,8 +329,16 @@ final class CompanionServer: @unchecked Sendable {
             }
 
             let latencyMs = Date().timeIntervalSince(start) * 1000
-            let items: [[String: Any]] = combined.prefix(limit).map { hit in
-                [
+            let qLower = q.lowercased()
+            let scored = combined.sorted { a, b in
+                let sa = Self.relevanceScore(fileName: a.fileName, path: a.path, ext: a.ext, matchKind: a.matchKind, query: qLower)
+                let sb = Self.relevanceScore(fileName: b.fileName, path: b.path, ext: b.ext, matchKind: b.matchKind, query: qLower)
+                if sa != sb { return sa > sb }
+                return a.modifiedAt > b.modifiedAt
+            }
+            let items: [[String: Any]] = scored.prefix(limit).map { hit in
+                let offloaded = Self.isICloudOffloaded(path: hit.path)
+                return [
                     "fileID": hit.fileID,
                     "chunkID": hit.chunkID,
                     "fileName": hit.fileName,
@@ -336,7 +350,8 @@ final class CompanionServer: @unchecked Sendable {
                     "pageNumber": hit.pageNumber as Any,
                     "lineStart": hit.lineStart as Any,
                     "mediaTimestampMs": hit.mediaTimestampMs as Any,
-                    "matchKind": hit.matchKind
+                    "matchKind": hit.matchKind,
+                    "isICloudOffloaded": offloaded
                 ]
             }
             sendJSON(connection, object: ["query": q, "latencyMs": (latencyMs * 10).rounded() / 10, "results": items])
@@ -436,7 +451,21 @@ final class CompanionServer: @unchecked Sendable {
                     """, arguments: [fileID]) else { return nil }
                 return (row["file_name"], row["current_path"])
             }
-            guard let record, let fileData = FileManager.default.contents(atPath: record.path) else {
+            guard let record else {
+                sendJSON(connection, status: "404 Not Found", object: ["error": "File not found in index"])
+                return
+            }
+            let fileURL = URL(fileURLWithPath: record.path)
+            if Self.isICloudOffloaded(path: record.path) {
+                try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
+                sendJSON(connection, status: "202 Accepted", object: [
+                    "status": "downloading_from_icloud",
+                    "fileName": record.name,
+                    "message": "This file is offloaded to iCloud Drive on your Mac. Download started — try again in a few seconds (or choose Keep Downloaded in Finder)."
+                ])
+                return
+            }
+            guard let fileData = FileManager.default.contents(atPath: record.path) else {
                 sendJSON(connection, status: "404 Not Found", object: ["error": "File unavailable or drive unplugged"])
                 return
             }
@@ -478,9 +507,45 @@ final class CompanionServer: @unchecked Sendable {
         }
     }
 
+    private static func isICloudOffloaded(path: String) -> Bool {
+        let url = URL(fileURLWithPath: path)
+        guard let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+              let status = values.ubiquitousItemDownloadingStatus else {
+            return false
+        }
+        return status == .notDownloaded
+    }
+
+    /// Relevance score prioritizing real user documents in ~/Documents & ~/Downloads
+    /// over code, repo fixtures, and UI mockup screenshots.
+    private static func relevanceScore(fileName: String, path: String, ext: String, matchKind: String, query: String) -> Int {
+        var score = 0
+        let lowerName = fileName.lowercased()
+        let lowerPath = path.lowercased()
+
+        // Match quality
+        if matchKind == "name" { score += 25 }
+        if !query.isEmpty && lowerName.contains(query) { score += 45 }
+
+        // File type priority (human documents > code > misc)
+        let humanDocs: Set<String> = ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "pages", "numbers", "key", "rtf", "csv"]
+        let codeFiles: Set<String> = ["swift", "ts", "tsx", "js", "jsx", "py", "cpp", "c", "h", "xml", "json", "jar", "kt", "rs", "go", "css", "html"]
+        if humanDocs.contains(ext) { score += 50 }
+        else if codeFiles.contains(ext) { score -= 30 }
+
+        // Folder priority (user folders > dev repos / mockup assets)
+        if lowerPath.contains("/documents/") || lowerPath.contains("/downloads/") { score += 25 }
+        if lowerPath.contains("/local-mac-brain/") || lowerPath.contains("/antigravity projects/") || lowerPath.contains("/docs/design/") || lowerPath.contains("sahayak-android") {
+            score -= 45
+        }
+        if lowerName.contains(".test.") || lowerName.contains("mock") { score -= 25 }
+        return score
+    }
+
     private func loadSessions() -> [PairedSession] {
-        guard let json = try? database.setting(forKey: Self.sessionsKey),
-              let data = json.data(using: .utf8),
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
+        guard let data = FileManager.default.contents(atPath: Self.sessionsURL.path),
               let sessions = try? JSONDecoder().decode([PairedSession].self, from: data) else {
             return []
         }
@@ -488,12 +553,17 @@ final class CompanionServer: @unchecked Sendable {
     }
 
     private func saveSession(_ session: PairedSession) {
+        sessionsLock.lock()
+        defer { sessionsLock.unlock() }
         let now = Date().timeIntervalSince1970
-        var active = loadSessions().filter { $0.expiresAt > now }
+        var active: [PairedSession] = []
+        if let data = FileManager.default.contents(atPath: Self.sessionsURL.path),
+           let existing = try? JSONDecoder().decode([PairedSession].self, from: data) {
+            active = existing.filter { $0.expiresAt > now }
+        }
         active.append(session)
-        if let data = try? JSONEncoder().encode(active),
-           let json = String(data: data, encoding: .utf8) {
-            try? database.setSetting(json, forKey: Self.sessionsKey)
+        if let encoded = try? JSONEncoder().encode(active) {
+            try? encoded.write(to: Self.sessionsURL, options: .atomic)
         }
     }
 
@@ -656,7 +726,7 @@ final class CompanionServer: @unchecked Sendable {
         }
         $('out').innerHTML = files.map(f=>{
           const [lbl, cls] = badgeInfo(f.fileName, f.ext);
-          const meta = [fmtBytes(f.byteSize), fmtDate(f.modifiedAt), shortPath(f.path)].filter(Boolean).join(' · ');
+          const meta = [fmtBytes(f.byteSize), fmtDate(f.modifiedAt), f.isICloudOffloaded ? '☁ iCloud' : '', shortPath(f.path)].filter(Boolean).join(' · ');
           const loc = f.pageNumber ? `p. ${f.pageNumber} · ` : '';
           const dl = `/api/file?id=${encodeURIComponent(f.fileID)}&token=${encodeURIComponent(tok)}`;
           const pv = dl + '&inline=1';
