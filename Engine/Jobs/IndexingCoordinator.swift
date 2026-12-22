@@ -61,6 +61,47 @@ public final class IndexingCoordinator: @unchecked Sendable {
     public func scanRoots(_ roots: [FolderWatcher.WatchRoot]) throws -> Int {
         var enqueued = 0
         let now = Date().timeIntervalSince1970
+        let fm = FileManager.default
+
+        // Pass 1 (instant, shallow-first): register real top-level & depth-1 files
+        // across EVERY root first — including iCloud dataless placeholders — so
+        // urgent personal docs (1Password, GST returns, passports, receipts) become
+        // searchable in < 1 second instead of waiting behind deep project folders.
+        var pass1URLs: [URL] = []
+        for root in roots {
+            let rootURL = URL(fileURLWithPath: root.path, isDirectory: true)
+            guard let topItems = try? fm.contentsOfDirectory(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for item in topItems {
+                if exclusions.isExcluded(path: item.path) { continue }
+                let isDir = (try? item.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                if !isDir {
+                    pass1URLs.append(item)
+                } else {
+                    // One level deep covers Documents/Taxes, Downloads/Receipts, etc.
+                    if let children = try? fm.contentsOfDirectory(
+                        at: item,
+                        includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey, .ubiquitousItemDownloadingStatusKey],
+                        options: [.skipsHiddenFiles]
+                    ) {
+                        for child in children where !exclusions.isExcluded(path: child.path) {
+                            if (try? child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) != true {
+                                pass1URLs.append(child)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !pass1URLs.isEmpty {
+            _ = try? identityStore.registerFiles(at: pass1URLs)
+            enqueued += pass1URLs.count
+        }
+
+        // Pass 2 (full depth, priority-tiered): enqueue extraction jobs.
         for root in roots {
             guard let enumerator = FileManager.default.enumerator(
                 at: URL(fileURLWithPath: root.path),
