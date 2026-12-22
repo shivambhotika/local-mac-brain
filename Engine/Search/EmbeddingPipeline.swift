@@ -48,6 +48,8 @@ public final class EmbeddingPipeline: @unchecked Sendable {
                 try store.insert(chunkID: chunk.id, embedding: vector)
             }
             index += batch.count
+            // Keep startup indexing cooperative with the UI and memory budgets.
+            await Task.yield()
         }
     }
 }
