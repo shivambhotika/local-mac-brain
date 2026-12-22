@@ -1,0 +1,36 @@
+name: DowseMobile
+options:
+  bundleIdPrefix: com.dowsemac
+  deploymentTarget:
+    iOS: "17.0"
+targets:
+  DowseMobile:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: DowseMobile
+    info:
+      path: DowseMobile/Info.plist
+      properties:
+        CFBundleDisplayName: Dowse
+        CFBundleName: Dowse
+        CFBundleIdentifier: com.dowsemac.mobile
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        NSLocalNetworkUsageDescription: "Dowse connects to your Mac over Wi-Fi or Tailscale to search and preview your files locally."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.dowsemac.mobile
+        PRODUCT_NAME: DowseMobile
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: "24Z2B23848"
+        IPHONEOS_DEPLOYMENT_TARGET: "17.0"

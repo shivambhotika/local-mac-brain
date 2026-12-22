@@ -40,6 +40,7 @@ public struct MainWindowView: View {
     let reclaimableText: String
     let watchedFolders: [WatchedFolder]
     let searchableCount: Int
+    let indexingStatus: String
     let content: (SidebarItem) -> AnyView
 
     public init(
@@ -48,6 +49,7 @@ public struct MainWindowView: View {
         reclaimableText: String,
         watchedFolders: [WatchedFolder],
         searchableCount: Int,
+        indexingStatus: String = "Idle",
         content: @escaping (SidebarItem) -> AnyView
     ) {
         _selection = selection
@@ -55,6 +57,7 @@ public struct MainWindowView: View {
         self.reclaimableText = reclaimableText
         self.watchedFolders = watchedFolders
         self.searchableCount = searchableCount
+        self.indexingStatus = indexingStatus
         self.content = content
     }
 
@@ -96,19 +99,26 @@ public struct MainWindowView: View {
         }
         .listStyle(.sidebar)
         .safeAreaInset(edge: .bottom) {
-            HStack(spacing: 6) {
-                Circle().fill(.green).frame(width: 7, height: 7).accessibilityHidden(true)
-                Text("Offline")
-                    .font(.system(size: 12))
-                Text("·")
-                Text(DesignSystem.countString(searchableCount, singular: "file"))
-                    .font(DesignSystem.monoFont)
+            VStack(alignment: .leading, spacing: 5) {
+                if indexingStatus.hasPrefix("Indexing") || indexingStatus.hasPrefix("Paused") {
+                    Label(indexingStatus, systemImage: indexingStatus.hasPrefix("Paused") ? "pause.circle" : "clock")
+                        .font(.caption)
+                        .foregroundStyle(indexingStatus.hasPrefix("Paused") ? .orange : .secondary)
+                        .help(indexingStatus.hasPrefix("Paused") ? "Indexing resumes automatically when conditions improve." : "Indexed files are available while Dowse works.")
+                }
+                HStack(spacing: 6) {
+                    Circle().fill(.green).frame(width: 7, height: 7).accessibilityHidden(true)
+                    Text("Offline").font(.system(size: 12))
+                    Text("·")
+                    Text(DesignSystem.countString(searchableCount, singular: "file"))
+                        .font(DesignSystem.monoFont)
+                }
+                .foregroundStyle(.secondary)
             }
-            .foregroundStyle(.secondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(10)
             .accessibilityElement(children: .combine)
-            .accessibilityLabel(Text("Offline, \(DesignSystem.countString(searchableCount, singular: "file")) searchable"))
+
         }
     }
 

@@ -1,4 +1,5 @@
 import Foundation
+@testable import Engine
 
 func withTemporaryWorkspace<T>(_ body: (URL) throws -> T) throws -> T {
     let url = FileManager.default.temporaryDirectory
@@ -16,4 +17,11 @@ func writeTestFile(_ url: URL, contents: String = "test") throws {
         withIntermediateDirectories: true
     )
     try Data(contents.utf8).write(to: url)
+}
+
+extension Job {
+    /// Test fixture constructor — jobs are normally produced by JobQueue.
+    static func makeTestInstance(fileID: String, path: String) -> Job {
+        Job.testMake(id: UUID().uuidString, type: .extractAndChunk, payload: ["fileID": fileID, "path": path])
+    }
 }

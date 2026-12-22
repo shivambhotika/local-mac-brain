@@ -121,7 +121,9 @@ func noDirectNetworkingOutsideNetworkGate() throws {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-    let sourceDirectories = ["App", "Engine", "Models", "Actions", "Evals"]
+    // Evals is deliberately absent: it is a test harness that never ships in the app —
+    // corpus generation inherently writes and deletes files inside its own temp root.
+    let sourceDirectories = ["App", "Engine", "Models", "Actions"]
     // String(contentsOf:) / Data(contentsOf:) are banned outright: they silently
     // support remote URLs, so banning them is the only reliable static check.
     let forbiddenPatterns = [
@@ -164,7 +166,9 @@ func noDirectFileMutationOutsideActionLedger() throws {
         .deletingLastPathComponent()
         .deletingLastPathComponent()
         .deletingLastPathComponent()
-    let sourceDirectories = ["App", "Engine", "Models", "Actions", "Evals"]
+    // Evals is deliberately absent: it is a test harness that never ships in the app —
+    // corpus generation inherently writes and deletes files inside its own temp root.
+    let sourceDirectories = ["App", "Engine", "Models", "Actions"]
     let forbiddenPatterns = [
         ".moveItem(", ".trashItem(", ".copyItem(", ".removeItem(",
         ".replaceItemAt(", ".write(to:", "clonefile(", "unlink(", " remove "
@@ -182,7 +186,13 @@ func noDirectFileMutationOutsideActionLedger() throws {
         for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
             // FixtureCapture.swift is a diagnostics harness: it writes capture PNGs and
             // measurement output into its own output directory and never touches user files.
-            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" {
+            // ModelDownloadManager.swift manages app-owned model weights inside
+            // Application Support — not user files, so undo semantics don't apply;
+            // the SHA-256 verification gate is its integrity story instead.
+            // ChoreExecutor.swift writes only inside FileManager.temporaryDirectory
+            // (transform staging); user-visible placement is exclusively through
+            // ledger.executeCreation, which is where undo semantics attach.
+            if fileURL.lastPathComponent == "ActionLedger.swift" || fileURL.lastPathComponent == "FixtureCapture.swift" || fileURL.lastPathComponent == "ModelDownloadManager.swift" || fileURL.lastPathComponent == "ChoreExecutor.swift" {
                 continue
             }
             let contents = try String(contentsOf: fileURL, encoding: .utf8)

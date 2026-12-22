@@ -20,8 +20,12 @@ public final class BrainDatabase: @unchecked Sendable {
         configuration.label = "LocalMacBrain"
         configuration.journalMode = .wal
         configuration.foreignKeysEnabled = true
+        configuration.busyMode = .timeout(10.0)
         configuration.prepareDatabase { db in
-            try db.execute(sql: "PRAGMA auto_vacuum = INCREMENTAL")
+            let current = (try? Int.fetchOne(db, sql: "PRAGMA auto_vacuum")) ?? 0
+            if current != 2 {
+                try? db.execute(sql: "PRAGMA auto_vacuum = INCREMENTAL")
+            }
         }
 
         queue = try DatabaseQueue(path: path, configuration: configuration)
@@ -93,6 +97,50 @@ public final class BrainDatabase: @unchecked Sendable {
                 """)
             // Rebuild covers rows created before the triggers existed.
             try db.execute(sql: "INSERT INTO files_fts(files_fts) VALUES ('rebuild');")
+        }
+        migrator.registerMigration("schema-v4") { db in
+            // Line ranges are the citation unit for plain text and code, complementing
+            // page_number (PDF) and media_timestamp_ms (audio/video) from SPEC 6.1.
+            try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_start INTEGER;")
+            try db.execute(sql: "ALTER TABLE chunks ADD COLUMN line_end INTEGER;")
+        }
+        migrator.registerMigration("schema-v5-semantic-intelligence", foreignKeyChecks: .deferred) { db in
+            // Clean any orphaned chunks left from prior manual purges before FK checks run.
+            try db.execute(sql: "DELETE FROM chunks WHERE file_id NOT IN (SELECT id FROM files);")
+            // Structured document categories, entities, banks/vendors, and dates extracted
+            // safely at index time (works even on iCloud dataless files via filename/path).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS file_entities (
+                    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    category TEXT NOT NULL,
+                    entity_type TEXT NOT NULL,
+                    entity_value TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    PRIMARY KEY (file_id, entity_type, entity_value)
+                );
+                CREATE INDEX IF NOT EXISTS idx_file_entities_file ON file_entities(file_id);
+                CREATE INDEX IF NOT EXISTS idx_file_entities_category ON file_entities(category);
+                CREATE INDEX IF NOT EXISTS idx_file_entities_lookup ON file_entities(entity_type, entity_value);
+                """)
+            // Local implicit feedback loop: remembers which files you actually open,
+            // preview, download, or cite for similar queries (zero cloud telemetry).
+            try db.execute(sql: """
+                CREATE TABLE IF NOT EXISTS interaction_events (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    query_norm TEXT NOT NULL,
+                    query_tokens TEXT NOT NULL,
+                    file_id TEXT NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+                    action TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_interaction_file ON interaction_events(file_id);
+                CREATE INDEX IF NOT EXISTS idx_interaction_query ON interaction_events(query_norm);
+                """)
+        }
+        migrator.registerMigration("schema-v6-icloud-cache") { db in
+            // Cache iCloud dataless state in SQLite so search never stalls on per-hit
+            // APFS/ubiquity resourceValues() stat calls.
+            try db.execute(sql: "ALTER TABLE files ADD COLUMN is_icloud_offloaded INTEGER NOT NULL DEFAULT 0;")
         }
         try migrator.migrate(queue)
     }

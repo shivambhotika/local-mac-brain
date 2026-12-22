@@ -8,6 +8,8 @@ let package = Package(
     ],
     products: [
         .executable(name: "App", targets: ["App"]),
+        .executable(name: "dowse-mcp", targets: ["DowseMCP"]),
+        .executable(name: "dowse-server", targets: ["DowseServer"]),
         .library(name: "Engine", targets: ["Engine"]),
         .library(name: "Models", targets: ["Models"]),
         .library(name: "Actions", targets: ["Actions"]),
@@ -24,6 +26,22 @@ let package = Package(
             name: "App",
             dependencies: ["Engine", "Models", "Actions", "AppUI", "DesignSystem"],
             path: "App"
+        ),
+        .executableTarget(
+            name: "DowseMCP",
+            dependencies: [
+                "Engine",
+                .product(name: "GRDB", package: "grdb-vector")
+            ],
+            path: "DowseMCP"
+        ),
+        .executableTarget(
+            name: "DowseServer",
+            dependencies: [
+                "Engine",
+                .product(name: "GRDB", package: "grdb-vector")
+            ],
+            path: "DowseServer"
         ),
         .target(
             name: "Engine",
@@ -58,13 +76,14 @@ let package = Package(
         .target(
             name: "Docs",
             path: "Docs",
-            exclude: ["PRD.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "ACCESSIBILITY.md", "design"],
+            exclude: ["PRD.md", "PRODUCT.md", "SPEC.md", "DECISIONS.md", "BUGS.md", "DESIGN.md", "PRODUCT_DECISIONS.md", "ACCESSIBILITY.md", "design"],
             sources: ["DocsModule.swift"]
         ),
         .testTarget(
             name: "EngineTests",
             dependencies: [
                 "Engine",
+                "Evals",
                 .product(name: "GRDB", package: "grdb-vector")
             ],
             path: "Tests/EngineTests"

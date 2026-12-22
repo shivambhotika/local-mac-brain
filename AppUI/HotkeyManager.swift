@@ -29,6 +29,7 @@ public final class HotkeyManager: @unchecked Sendable {
 
     private var hotkeyRef: EventHotKeyRef?
     private var handler: EventHandlerRef?
+    public private(set) var registeredHotkey: Hotkey?
     private let onFire: () -> Void
 
     public init(onFire: @escaping () -> Void) {
@@ -37,27 +38,29 @@ public final class HotkeyManager: @unchecked Sendable {
 
     /// Attempts to register the hotkey. `.conflict` means another app already owns it.
     public func register(_ hotkey: Hotkey) -> RegistrationResult {
-        unregister()
+        if registeredHotkey == hotkey { return .registered }
 
-        var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        let userData = Unmanaged.passUnretained(self).toOpaque()
-        InstallEventHandler(
-            GetApplicationEventTarget(),
-            { _, _, userData -> OSStatus in
-                guard let userData else {
+        if handler == nil {
+            var eventType = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            let userData = Unmanaged.passUnretained(self).toOpaque()
+            InstallEventHandler(
+                GetApplicationEventTarget(),
+                { _, _, userData -> OSStatus in
+                    guard let userData else {
+                        return noErr
+                    }
+                    let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
+                    DispatchQueue.main.async {
+                        manager.onFire()
+                    }
                     return noErr
-                }
-                let manager = Unmanaged<HotkeyManager>.fromOpaque(userData).takeUnretainedValue()
-                DispatchQueue.main.async {
-                    manager.onFire()
-                }
-                return noErr
-            },
-            1,
-            &eventType,
-            userData,
-            &handler
-        )
+                },
+                1,
+                &eventType,
+                userData,
+                &handler
+            )
+        }
 
         let hotkeyID = EventHotKeyID(signature: OSType(0x4457_5345), id: 1) // 'DWSE'
         var ref: EventHotKeyRef?
@@ -72,7 +75,9 @@ public final class HotkeyManager: @unchecked Sendable {
         guard status == noErr, let ref else {
             return .conflict
         }
+        if let previous = hotkeyRef { UnregisterEventHotKey(previous) }
         hotkeyRef = ref
+        registeredHotkey = hotkey
         return .registered
     }
 
@@ -81,6 +86,7 @@ public final class HotkeyManager: @unchecked Sendable {
             UnregisterEventHotKey(ref)
             hotkeyRef = nil
         }
+        registeredHotkey = nil
         if let handler {
             RemoveEventHandler(handler)
             self.handler = nil
