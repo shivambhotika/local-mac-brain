@@ -37,7 +37,7 @@ public final class DowseAppState: ObservableObject {
     @Published var watchedFolders: [WatchedFolder] = []
 
     // Network
-    @Published var networkEnabled = true {
+    @Published var networkEnabled = false {
         didSet {
             Task {
                 await networkGate?.setNetworkAccessEnabled(networkEnabled)
@@ -110,7 +110,7 @@ public final class DowseAppState: ObservableObject {
         coordinator.installEmbeddingPipeline(embeddings: embeddings)
         self.coordinator = coordinator
 
-        let persistedEnabled = (try? database.setting(forKey: "networkAccessEnabled")).flatMap { $0 == "1" } ?? true
+        let persistedEnabled = (try? database.setting(forKey: "networkAccessEnabled")).flatMap { $0 == "1" } ?? false
         let gate = NetworkGate(
             networkAccessEnabled: persistedEnabled,
             eventSink: DatabaseNetworkEventSink(database: database),
@@ -207,8 +207,22 @@ public final class DowseAppState: ObservableObject {
 
     // MARK: - Search / Ask / Do
 
+    private var searchTask: Task<Void, Never>?
+    private var askTask: Task<Void, Never>?
+    private var choreTask: Task<Void, Never>?
+    private var choreCandidates: [URL] = []
+
+    private var semanticEnabled: Bool {
+        (try? database.setting(forKey: "semanticSearchEnabled")) != "0"
+            && AppleNaturalLanguageEmbeddingProvider.isNativeEmbeddingAvailable
+    }
+
     public func search() {
+        searchTask?.cancel()
+        askTask?.cancel()
+        choreTask?.cancel()
         selection = 0
+        askIsLoading = false
         askResponse = nil
         doPreview = nil
         doPlan = nil
@@ -221,6 +235,11 @@ public final class DowseAppState: ObservableObject {
             return
         }
         if query.hasPrefix("?") || query.hasPrefix(">") {
+            if !hybridResults.isEmpty || !results.isEmpty {
+                var seen = Set<String>()
+                let matched = hybridResults.map(\.path) + results.map(\.path)
+                choreCandidates = matched.filter { seen.insert($0).inserted }.map { URL(fileURLWithPath: $0) }
+            }
             results = []
             hybridResults = []
             activeTokens = []
@@ -234,13 +253,15 @@ public final class DowseAppState: ObservableObject {
         if parsed.modifiedAfter != nil { tokens.append(FilterToken(label: "Recent")) }
         activeTokens = tokens
 
-        let lexicalQuery = parsed.freeText.isEmpty ? query : parsed.freeText
-        results = (try? searchEngine.search(query: lexicalQuery, limit: 24)) ?? results
+        choreCandidates = []
+        hybridResults = []
+        results = (try? searchEngine.search(parsed: parsed, limit: 24)) ?? []
 
         let currentQuery = query
-        Task {
-            if let hybrid = try? await hybridSearch.search(parsed: parsed, limit: 16).results,
-               currentQuery == query {
+        let useVectorSearch = semanticEnabled
+        searchTask = Task {
+            if let hybrid = try? await hybridSearch.search(parsed: parsed, limit: 16, includeVectorLeg: useVectorSearch).results,
+               !Task.isCancelled, currentQuery == query {
                 self.hybridResults = hybrid
             }
         }
@@ -254,9 +275,11 @@ public final class DowseAppState: ObservableObject {
         askResponse = nil
         let hybrid = hybridSearch
         let engine = askEngine
-        Task {
+        let useVectorSearch = semanticEnabled
+        askTask?.cancel()
+        askTask = Task {
             let response = try? await engine.ask(question: question) { q in
-                let hits = (try? await hybrid.search(query: q, limit: 8).results) ?? []
+                let hits = (try? await hybrid.search(query: q, limit: 8, includeVectorLeg: useVectorSearch).results) ?? []
                 return hits.map { hit in
                     RetrievedChunk(
                         chunkID: hit.chunkID,
@@ -271,6 +294,7 @@ public final class DowseAppState: ObservableObject {
                     )
                 }
             }
+            guard !Task.isCancelled else { return }
             self.askResponse = response ?? AskResponse(outcome: .abstained(closestFiles: []))
             self.askIsLoading = false
         }
@@ -284,21 +308,18 @@ public final class DowseAppState: ObservableObject {
         doPreview = nil
         doPlan = nil
 
-        // Candidate files: use current search matches if any, else recently modified indexed files.
-        let candidates: [URL]
-        if !hybridResults.isEmpty {
-            candidates = Array(Set(hybridResults.map(\.path))).prefix(25).map { URL(fileURLWithPath: $0) }
-        } else if !results.isEmpty {
-            candidates = results.prefix(25).map { URL(fileURLWithPath: $0.path) }
-        } else {
-            candidates = (try? searchEngine.search(query: "a", limit: 15))?.map { URL(fileURLWithPath: $0.path) } ?? []
-        }
+        let candidates = choreCandidates.isEmpty
+            ? (try? searchEngine.recentFiles(limit: 15).map { URL(fileURLWithPath: $0.path) }) ?? []
+            : Array(choreCandidates.prefix(25))
 
         let planner = chorePlanner
         let executor = choreExecutor
-        Task {
+        choreTask?.cancel()
+        choreTask = Task {
             do {
-                guard let plan = try await planner.plan(request: request, candidateFiles: candidates) else {
+                let plan = try await planner.plan(request: request, candidateFiles: candidates)
+                guard !Task.isCancelled else { return }
+                guard let plan else {
                     self.doError = "I couldn't map that request to a safe chore yet."
                     return
                 }
@@ -306,6 +327,7 @@ public final class DowseAppState: ObservableObject {
                 self.doPlan = plan
                 self.doPreview = preview
             } catch {
+                guard !Task.isCancelled else { return }
                 self.doError = "Preview failed: \(error.localizedDescription)"
             }
         }
@@ -327,24 +349,9 @@ public final class DowseAppState: ObservableObject {
         doIsRunning = false
     }
 
-    public func undoLastBatch() {
-        guard let batchID = lastBatchID else {
-            if let latest = try? ledger.recentBatches().first(where: { !$0.isReverted }),
-               let uuid = UUID(uuidString: latest.id) {
-                _ = try? ledger.undo(batchID: uuid)
-                showToast("Undid: \(latest.intentDescription)")
-                return
-            }
-            showToast("Nothing to undo.")
-            return
-        }
-        _ = try? ledger.undo(batchID: batchID)
-        lastBatchID = nil
-        showToast("Undid last batch.")
-    }
-
     public func loadNetworkLog() {
-        networkLog = ((try? database.recentNetworkEvents(limit: 100)) ?? []).reversed()
+        let latest = (try? database.recentNetworkEvents(limit: 100)) ?? []
+        if latest != networkLog { networkLog = latest }
     }
 }
 

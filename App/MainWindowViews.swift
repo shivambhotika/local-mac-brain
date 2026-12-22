@@ -16,6 +16,10 @@ struct LiveCleanupView: View {
     @State private var undoBatchID: UUID?
     @State private var undoStripText: String?
     @State private var isScanning = false
+    @State private var trashReview: [String] = []
+    @State private var reviewingTrash = false
+    @State private var showingUndo = false
+    @State private var cleanupError: String?
 
     private var tiles: [CleanupTile] {
         guard let findings else {
@@ -74,7 +78,7 @@ struct LiveCleanupView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Cleanup")
                         .font(DesignSystem.windowTitleFont)
-                    Text("Duplicates, stale installers, and old screenshots. Everything goes to Trash and is undoable.")
+                    Text("Review files you can reclaim. Changes go to Trash and appear in History.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -126,12 +130,9 @@ struct LiveCleanupView: View {
                     Text(undoStripText)
                         .font(.system(size: 12))
                     Spacer()
-                    if let batchID = undoBatchID {
+                    if undoBatchID != nil {
                         Button("Undo") {
-                            _ = try? state.ledger.undo(batchID: batchID)
-                            self.undoBatchID = nil
-                            self.undoStripText = "Restored from Trash."
-                            refresh()
+                            showingUndo = true
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.small)
@@ -168,6 +169,7 @@ struct LiveCleanupView: View {
                         ))
                         .toggleStyle(.checkbox)
                         .labelsHidden()
+                        .accessibilityLabel("Select \(item.file.fileName)")
 
                         let visual = FileKindVisuals.iconAndTint(for: item.file.fileName)
                         Image(systemName: visual.icon)
@@ -193,9 +195,11 @@ struct LiveCleanupView: View {
                             Image(systemName: "folder")
                         }
                         .buttonStyle(.plain)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(.secondary)
+                        .help("Reveal in Finder")
+                        .accessibilityLabel("Reveal \(item.file.fileName) in Finder")
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                 }
                 .listStyle(.inset)
             }
@@ -208,7 +212,7 @@ struct LiveCleanupView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                 Spacer()
-                if !currentFiles.isEmpty {
+                if !currentFiles.isEmpty && selectedTileID != "near" {
                     Button(selectedPaths.count == currentFiles.count ? "Deselect All" : "Select All") {
                         if selectedPaths.count == currentFiles.count {
                             selectedPaths.removeAll()
@@ -217,16 +221,59 @@ struct LiveCleanupView: View {
                         }
                     }
                 }
-                Button("Move to Trash") {
-                    trashSelected()
+                Button("Review Trash…") {
+                    trashReview = selectedPaths.sorted()
+                    reviewingTrash = true
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(selectedPaths.isEmpty)
+                .disabled(selectedPaths.isEmpty || isScanning)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 12)
         }
         .background(DesignSystem.canvas)
+        .sheet(isPresented: $reviewingTrash) {
+            VStack(alignment: .leading, spacing: 0) {
+                VStack(alignment: .leading, spacing: 5) {
+                    Label("Move \(DesignSystem.countString(trashReview.count, singular: "file")) to Trash?", systemImage: "trash")
+                        .font(.title2.weight(.semibold))
+                    Text("Review the originals below. You can restore this batch from History.")
+                        .foregroundStyle(.secondary)
+                }.padding(18)
+                Divider()
+                List(trashReview, id: \.self) { path in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text((path as NSString).lastPathComponent).font(.callout.weight(.medium))
+                        Text((path as NSString).abbreviatingWithTildeInPath).font(DesignSystem.monoFont).foregroundStyle(.secondary)
+                    }.padding(.vertical, 3)
+                }
+                Divider()
+                HStack {
+                    Text(Self.formatBytes(selectedBytes)).font(DesignSystem.monoFont).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Cancel") { reviewingTrash = false }.keyboardShortcut(.cancelAction)
+                    Button("Move to Trash", role: .destructive) {
+                        reviewingTrash = false
+                        trashSelected(trashReview)
+                    }.buttonStyle(.borderedProminent).tint(.red)
+                }.padding(16)
+            }.frame(width: 560, height: 390)
+        }
+        .sheet(isPresented: $showingUndo) {
+            if let batchID = undoBatchID {
+                UndoSheetContainer(state: state, batchID: batchID.uuidString, batchName: "Move to Trash") {
+                    showingUndo = false
+                    if (try? state.ledger.planUndo(batchID: batchID).entries.isEmpty) == true {
+                        undoBatchID = nil
+                        undoStripText = nil
+                    }
+                    refresh()
+                }
+            }
+        }
+        .alert("Cleanup couldn’t finish", isPresented: Binding(
+            get: { cleanupError != nil }, set: { if !$0 { cleanupError = nil } }
+        )) { Button("OK", role: .cancel) { cleanupError = nil } } message: { Text(cleanupError ?? "") }
         .onAppear {
             if findings == nil {
                 refresh()
@@ -242,6 +289,7 @@ struct LiveCleanupView: View {
             await MainActor.run {
                 self.findings = result
                 self.isScanning = false
+                self.selectedPaths.formIntersection(self.currentFiles.map(\.file.path))
                 if let result {
                     state.reclaimableText = result.totalReclaimableBytes > 0 ? Self.formatBytes(result.totalReclaimableBytes) : ""
                 }
@@ -249,8 +297,8 @@ struct LiveCleanupView: View {
         }
     }
 
-    private func trashSelected() {
-        let plans = selectedPaths.map { TrashPlan(source: URL(fileURLWithPath: $0)) }
+    private func trashSelected(_ selection: [String]) {
+        let plans = selection.map { TrashPlan(source: URL(fileURLWithPath: $0)) }
         guard !plans.isEmpty else { return }
         do {
             let batchID = try state.ledger.executeTrash(plans, intentDescription: "Cleanup: Move \(DesignSystem.countString(plans.count, singular: "file")) to Trash")
@@ -259,7 +307,8 @@ struct LiveCleanupView: View {
             selectedPaths.removeAll()
             refresh()
         } catch {
-            undoStripText = "Some files couldn't be moved to Trash: \(error.localizedDescription)"
+            cleanupError = "\(error.localizedDescription) Check History for any completed changes."
+            refresh()
         }
     }
 
@@ -354,11 +403,8 @@ struct LibraryBrowserView: View {
                         )
                         if let text = selected.previewText, !text.isEmpty {
                             HStack {
-                                Button(copiedToast ? "Copied!" : "Copy Extracted Text") {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(text, forType: .string)
-                                    copiedToast = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copiedToast = false }
+                                Button(copiedToast ? "Copied" : "Copy Extracted Text") {
+                                    copyIndexedText(for: selected)
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.small)
@@ -379,6 +425,22 @@ struct LibraryBrowserView: View {
         .onAppear(perform: reload)
         .onChange(of: filter) { _, _ in reload() }
         .onChange(of: searchText) { _, _ in reload() }
+        .onChange(of: state.searchableCount) { _, _ in reload() }
+        .onChange(of: selectedItem?.id) { _, _ in copiedToast = false }
+    }
+
+    private func copyIndexedText(for file: LibraryItem) {
+        let chunks = (try? state.database.queue.read { db in
+            try String.fetchAll(db, sql: "SELECT text_content FROM chunks WHERE file_id = ? ORDER BY chunk_index", arguments: [file.id])
+        }) ?? []
+        guard !chunks.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(chunks.joined(separator: "\n\n"), forType: .string)
+        copiedToast = true
+        Task {
+            try? await Task.sleep(for: .milliseconds(1500))
+            if selectedItem?.id == file.id { copiedToast = false }
+        }
     }
 
     private func reload() {
@@ -425,9 +487,7 @@ struct LibraryBrowserView: View {
             }
         }) ?? []
         items = loaded
-        if selectedItem == nil {
-            selectedItem = loaded.first
-        }
+        selectedItem = loaded.first(where: { $0.id == selectedItem?.id }) ?? loaded.first
     }
 }
 
@@ -562,141 +622,184 @@ struct RulesView: View {
     @State private var rules: [CompiledRule] = []
     @State private var naturalInput = ""
     @State private var draftRule: CompiledRule?
-    @State private var previewMatches: [URL] = []
-    @State private var activeRuleName: String?
+    @State private var editingField: RuleField?
+    @State private var preview: RuleReview?
     @State private var statusText: String?
+    @State private var isCompiling = false
+
+    private struct RuleReview: Identifiable {
+        let id = UUID()
+        let name: String
+        let plan: ChorePlan
+        let preview: ChorePreview
+    }
+
+    private enum RuleField: String, CaseIterable, Identifiable {
+        case source = "Source", kind = "Kind", contains = "Contains", destination = "Destination"
+        var id: String { rawValue }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Rules")
-                    .font(DesignSystem.windowTitleFont)
-                Text("Write a rule in plain English, review the compiled chips, dry-run, and undo anytime.")
-                    .font(.system(size: 12))
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("Rules").font(DesignSystem.windowTitleFont)
+                Text("Describe a file move. Review the rule, then dry run it against your index.")
+                    .font(.callout).foregroundStyle(.secondary)
             }
-
-            // Plain-English compiler input
             HStack(spacing: 8) {
-                TextField("e.g. Move PDFs containing invoice from Downloads to Documents/Invoices", text: $naturalInput)
-                    .textFieldStyle(.roundedBorder)
-                    .onSubmit(compileDraft)
-                Button("Compile Rule", action: compileDraft)
-                    .buttonStyle(.borderedProminent)
+                TextField("Move PDFs containing invoice from Downloads to Finance", text: $naturalInput)
+                    .textFieldStyle(.roundedBorder).onSubmit(compileDraft)
+                Button(isCompiling ? "Compiling…" : "Compile Rule", action: compileDraft)
+                    .disabled(isCompiling || naturalInput.trimmingCharacters(in: .whitespaces).isEmpty)
             }
 
-            // Editable chip preview
             if let draft = draftRule {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        if let ext = draft.fileExtension {
-                            chip("Kind: .\(ext.uppercased())")
-                        }
-                        if let contains = draft.nameOrTextContains {
-                            chip("Contains: “\(contains)”")
-                        }
-                        if let src = draft.sourceFolderContains {
-                            chip("From: \(src.capitalized)")
-                        }
-                        chip("To: \(draft.destinationPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Move files", systemImage: "arrow.right").font(.callout.weight(.semibold))
                         Spacer()
-                        Button("Clear") { draftRule = nil }
-                        Button("Save Rule") {
-                            rules.append(draft)
-                            saveRules()
-                            draftRule = nil
-                            naturalInput = ""
-                            statusText = "Saved rule “\(draft.name)”."
+                        Button("Clear") { draftRule = nil; naturalInput = "" }
+                        Button("Save Rule") { saveDraft(draft) }
+                            .buttonStyle(.borderedProminent)
+                            .disabled(!validDestination(draft))
+                    }
+                    HStack(spacing: 7) {
+                        ForEach(RuleField.allCases) { field in
+                            ruleChip(field, draft: draft)
                         }
-                        .buttonStyle(.borderedProminent)
                     }
                 }
-                .padding(10)
-                .background(DesignSystem.ore.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .padding(12)
+                .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9))
+                .overlay(RoundedRectangle(cornerRadius: 9).strokeBorder(DesignSystem.hairline))
             }
 
             if let statusText {
                 Text(statusText)
-                    .font(.system(size: 12))
-                    .foregroundStyle(.green)
+                    .font(.callout).foregroundStyle(.secondary)
             }
-
+            Divider()
+            Text("Saved rules").font(.callout.weight(.semibold))
             if rules.isEmpty {
-                Text("No rules yet. Type a plain-English rule above to get started.")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.tertiary)
-                    .padding(.vertical, 20)
+                ContentUnavailableView("No saved rules", systemImage: "checklist",
+                                       description: Text("Compile a file move to create one."))
             } else {
-                List {
-                    ForEach(rules) { rule in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(rule.name)
-                                    .font(.system(size: 13, weight: .semibold))
-                                Text("\(rule.fileExtension.map { ".\($0)" } ?? "Any")\(rule.nameOrTextContains.map { " containing “\($0)”" } ?? "") → \(rule.destinationPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"))")
-                                    .font(DesignSystem.monoFont)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Dry Run") { runPreview(rule) }
-                            Button("Delete") {
-                                rules.removeAll { $0.id == rule.id }
-                                saveRules()
-                            }
-                            .foregroundStyle(.red)
-                        }
-                    }
-                }
-                .listStyle(.inset)
-            }
-
-            if let activeRuleName, !previewMatches.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
+                List(rules) { rule in
                     HStack {
-                        Text("Preview for “\(activeRuleName)”: \(DesignSystem.countString(previewMatches.count, singular: "file"))")
-                            .font(.system(size: 12, weight: .semibold))
-                        Spacer()
-                        Button("Apply with Undo") {
-                            if let rule = rules.first(where: { $0.name == activeRuleName }) {
-                                executeRule(rule)
-                            }
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(rule.name).font(.callout.weight(.semibold))
+                            Text((rule.destinationPath as NSString).abbreviatingWithTildeInPath)
+                                .font(DesignSystem.monoFont).foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.borderedProminent)
+                        Spacer()
+                        Button("Dry Run") { runPreview(rule) }.buttonStyle(.bordered)
+                        Menu {
+                            Button("Edit") { draftRule = rule; statusText = nil }
+                            Button("Delete Rule", role: .destructive) { persist(rules.filter { $0.id != rule.id }) }
+                        } label: {
+                            Label("Rule actions", systemImage: "ellipsis.circle")
+                        }.menuStyle(.borderlessButton).labelStyle(.iconOnly)
                     }
-                    Text(previewMatches.prefix(5).map(\.lastPathComponent).joined(separator: ", "))
-                        .font(DesignSystem.monoFont)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-                .padding(12)
-                .background(DesignSystem.ore.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .padding(.vertical, 4)
+                }.listStyle(.inset)
             }
-            Spacer()
         }
         .padding(20)
         .background(DesignSystem.canvas)
         .onAppear(perform: loadRules)
+        .task(id: naturalInput) {
+            guard !naturalInput.isEmpty else { return }
+            let input = naturalInput
+            do { try await Task.sleep(for: .milliseconds(230)) } catch { return }
+            if let result = RuleCompiler().compileDeterministically(input), !Task.isCancelled {
+                draftRule = result
+                statusText = nil
+            }
+        }
+        .sheet(item: $preview) { review in
+            DoPreviewView(
+                preview: review.preview,
+                errorMessage: nil,
+                isRunning: false,
+                onRun: { executeRule(review) },
+                onCancel: { preview = nil },
+                runTitle: "Apply with Undo"
+            ).frame(width: 660)
+        }
     }
 
-    private func chip(_ label: String) -> some View {
-        Text(label)
-            .font(DesignSystem.monoFont)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(0.06))
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+    private func ruleChip(_ field: RuleField, draft: CompiledRule) -> some View {
+        Button {
+            editingField = field
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(field.rawValue).font(.caption).foregroundStyle(.secondary)
+                Text(value(field, in: draft)).font(.callout.weight(.medium)).lineLimit(1).truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(8).background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .help("Edit \(field.rawValue.lowercased())")
+        .popover(isPresented: Binding(get: { editingField == field }, set: { if !$0 { editingField = nil } })) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(field.rawValue).font(.headline)
+                TextField(field.rawValue, text: Binding(
+                    get: { value(field, in: draftRule ?? draft, usePlaceholder: false) },
+                    set: { setValue($0, for: field) }
+                )).textFieldStyle(.roundedBorder)
+                  .onSubmit { editingField = nil }
+                if field == .destination {
+                    Button("Choose Folder…", action: chooseDestination)
+                }
+                Button("Done") { editingField = nil }.keyboardShortcut(.defaultAction)
+            }.padding(16).frame(width: 280)
+        }
+    }
+
+    private func value(_ field: RuleField, in draft: CompiledRule, usePlaceholder: Bool = true) -> String {
+        switch field {
+        case .source: draft.sourceFolderContains ?? (usePlaceholder ? "Any folder" : "")
+        case .kind: draft.fileExtension ?? (usePlaceholder ? "Any type" : "")
+        case .contains: draft.nameOrTextContains ?? (usePlaceholder ? "Any text" : "")
+        case .destination: (draft.destinationPath as NSString).abbreviatingWithTildeInPath
+        }
+    }
+
+    private func setValue(_ value: String, for field: RuleField) {
+        let match = value.isEmpty ? nil : value
+        switch field {
+        case .source: draftRule?.sourceFolderContains = match
+        case .kind: draftRule?.fileExtension = match
+        case .contains: draftRule?.nameOrTextContains = match
+        case .destination: draftRule?.destinationPath = (value as NSString).expandingTildeInPath
+        }
+    }
+
+    private func chooseDestination() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.prompt = "Choose Folder"
+        if panel.runModal() == .OK, let url = panel.url {
+            draftRule?.destinationPath = url.path
+            editingField = nil
+        }
     }
 
     private func compileDraft() {
         let input = naturalInput
+        guard !isCompiling, !input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        isCompiling = true
         Task {
-            if let compiled = await RuleCompiler().compile(input) {
-                draftRule = compiled
+            let result = await RuleCompiler().compile(input)
+            isCompiling = false
+            guard input == naturalInput else { return }
+            if let result {
+                draftRule = result
                 statusText = nil
             } else {
-                statusText = "Couldn't parse that rule yet — try: “Move PDFs containing invoice from Downloads to Documents/Invoices”."
+                statusText = "Try describing a file type, source folder, and destination."
             }
         }
     }
@@ -704,56 +807,107 @@ struct RulesView: View {
     private func loadRules() {
         guard let json = try? state.database.setting(forKey: "savedRulesJSON"),
               let data = json.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode([CompiledRule].self, from: data) else {
-            return
-        }
+              let decoded = try? JSONDecoder().decode([CompiledRule].self, from: data) else { return }
         rules = decoded
     }
 
-    private func saveRules() {
-        if let data = try? JSONEncoder().encode(rules),
-           let json = String(data: data, encoding: .utf8) {
-            try? state.database.setSetting(json, forKey: "savedRulesJSON")
+    private func validDestination(_ rule: CompiledRule) -> Bool {
+        rule.destinationPath.trimmingCharacters(in: .whitespaces).hasPrefix("/")
+    }
+
+    private func saveDraft(_ draft: CompiledRule) {
+        var record = draft
+        record.fileExtension = normalized(record.fileExtension)?.trimmingCharacters(in: CharacterSet(charactersIn: ".")).lowercased()
+        if record.fileExtension == "" { record.fileExtension = nil }
+        record.sourceFolderContains = normalized(record.sourceFolderContains)
+        record.nameOrTextContains = normalized(record.nameOrTextContains)
+        let destination = URL(fileURLWithPath: record.destinationPath, isDirectory: true).standardizedFileURL
+        record.destinationPath = destination.path
+        let target = destination.lastPathComponent.isEmpty ? destination.path : destination.lastPathComponent
+        let kind = record.fileExtension.map { $0.uppercased() + " files" } ?? "files"
+        let scope = record.sourceFolderContains.map { " from \($0)" } ?? ""
+        let filter = record.nameOrTextContains.map { " containing “\($0)”" } ?? ""
+        record.name = "Move \(kind)\(filter)\(scope) → \(target)"
+        guard record.fileExtension != nil || record.sourceFolderContains != nil || record.nameOrTextContains != nil else {
+            statusText = "Give the rule a file type, source, or text match."
+            return
+        }
+        let updated = rules.contains { $0.id == record.id }
+            ? rules.map { $0.id == record.id ? record : $0 }
+            : rules + [record]
+        if persist(updated) {
+            draftRule = nil
+            naturalInput = ""
+            statusText = "Saved rule."
+        }
+    }
+
+    private func normalized(_ text: String?) -> String? {
+        guard let trimmed = text?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    @discardableResult
+    private func persist(_ updated: [CompiledRule]) -> Bool {
+        do {
+            let data = try JSONEncoder().encode(updated)
+            try state.database.setSetting(String(decoding: data, as: UTF8.self), forKey: "savedRulesJSON")
+            rules = updated
+            return true
+        } catch {
+            statusText = "Couldn’t save rules. \(error.localizedDescription)"
+            return false
         }
     }
 
     private func runPreview(_ rule: CompiledRule) {
-        let matches: [URL] = (try? state.database.queue.read { db in
-            let rows = try Row.fetchAll(db, sql: """
-                SELECT current_path, file_name, file_extension FROM files WHERE is_deleted = 0
-                """)
-            return rows.compactMap { row in
-                let ext = ((row["file_extension"] as String?) ?? "").lowercased()
-                let name = ((row["file_name"] as String?) ?? "").lowercased()
-                let path: String = row["current_path"]
-                if let expectedExt = rule.fileExtension, ext != expectedExt.lowercased() {
-                    return nil
+        let destination = URL(fileURLWithPath: rule.destinationPath, isDirectory: true).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: destination.path, isDirectory: &isDirectory), isDirectory.boolValue else {
+            statusText = "The destination folder is unavailable. Edit this rule to choose a folder."
+            return
+        }
+        do {
+            let matches: [URL] = try state.database.queue.read { db in
+                let term = rule.nameOrTextContains ?? ""
+                let rows = try Row.fetchAll(db, sql: """
+                    SELECT current_path, file_extension FROM files f
+                    WHERE is_deleted = 0 AND (
+                        ? = '' OR instr(lower(file_name), lower(?)) > 0 OR EXISTS (
+                            SELECT 1 FROM chunks c WHERE c.file_id = f.id AND instr(lower(c.text_content), lower(?)) > 0
+                        )
+                    ) ORDER BY current_path
+                    """, arguments: [term, term, term])
+                return rows.compactMap { row in
+                    let ext: String? = row["file_extension"]
+                    let path: String = row["current_path"]
+                    let url = URL(fileURLWithPath: path).standardizedFileURL
+                    if let expected = rule.fileExtension, ext?.caseInsensitiveCompare(expected) != .orderedSame { return nil }
+                    if let source = rule.sourceFolderContains,
+                       !url.deletingLastPathComponent().pathComponents.contains(where: { $0.caseInsensitiveCompare(source) == .orderedSame }) { return nil }
+                    if url.deletingLastPathComponent().path == destination.path { return nil }
+                    return url
                 }
-                if let src = rule.sourceFolderContains, !path.lowercased().contains(src.lowercased()) {
-                    return nil
-                }
-                if let contains = rule.nameOrTextContains, !name.contains(contains.lowercased()) {
-                    return nil
-                }
-                if path.hasPrefix(rule.destinationPath) { return nil }
-                return URL(fileURLWithPath: path)
             }
-        }) ?? []
-        activeRuleName = rule.name
-        previewMatches = matches
-        statusText = matches.isEmpty ? "No matching files found for “\(rule.name)”." : nil
+            guard !matches.isEmpty else {
+                statusText = "No indexed files match this rule."
+                return
+            }
+            let plan = ChorePlan.move(files: matches, destination: destination)
+            preview = RuleReview(name: rule.name, plan: plan, preview: try state.choreExecutor.preview(plan))
+            statusText = nil
+        } catch {
+            statusText = "Couldn’t prepare the dry run. \(error.localizedDescription)"
+        }
     }
 
-    private func executeRule(_ rule: CompiledRule) {
-        let destURL = URL(fileURLWithPath: rule.destinationPath, isDirectory: true)
-        try? FileManager.default.createDirectory(at: destURL, withIntermediateDirectories: true)
-        let plans = previewMatches.map {
-            MovePlan(source: $0, destination: destURL.appendingPathComponent($0.lastPathComponent))
-        }
-        guard !plans.isEmpty else { return }
-        if (try? state.ledger.executeMoves(plans, intentDescription: "Rule: \(rule.name)")) != nil {
-            statusText = "Moved \(DesignSystem.countString(plans.count, singular: "file")). Undo anytime in History."
-            previewMatches = []
+    private func executeRule(_ review: RuleReview) {
+        defer { preview = nil }
+        do {
+            state.lastBatchID = try state.choreExecutor.execute(review.plan, intentDescription: "Rule: \(review.name)")
+            statusText = "Moved \(DesignSystem.countString(review.preview.rows.count, singular: "file")). Undo from History."
+        } catch {
+            statusText = "\(error.localizedDescription) Check History for any completed changes."
         }
     }
 }

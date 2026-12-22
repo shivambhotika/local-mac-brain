@@ -62,3 +62,27 @@ func searchOrderingAndHighlights() throws {
         #expect(results.allSatisfy { !$0.matchRanges.isEmpty })
     }
 }
+
+@Test("Command bar filters apply to initial lexical rows and filter-only queries")
+func commandBarLexicalFilters() throws {
+    try withTemporaryWorkspace { workspace in
+        let database = try BrainDatabase(path: workspace.appendingPathComponent("brain.sqlite").path)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        try database.write { db in
+            try db.execute(literal: """
+                INSERT INTO files (id, file_inode, volume_uuid, current_path, file_name, file_extension, byte_size, created_at, modified_at)
+                VALUES
+                ('recent', 1, 'vol', '/Downloads/receipt.pdf', 'receipt.pdf', 'pdf', 10, 1, \(now.timeIntervalSince1970)),
+                ('old', 2, 'vol', '/Downloads/receipt-old.pdf', 'receipt-old.pdf', 'pdf', 10, 1, 1),
+                ('outside', 3, 'vol', '/Desktop/receipt-scan.pdf', 'receipt-scan.pdf', 'pdf', 10, 1, \(now.timeIntervalSince1970)),
+                ('wrong-type', 4, 'vol', '/Downloads/receipt.txt', 'receipt.txt', 'txt', 10, 1, \(now.timeIntervalSince1970))
+                """)
+        }
+        let engine = SearchEngine(database: database)
+        for query in ["receipt kind:pdf in:Downloads last week", "kind:pdf in:Downloads last week"] {
+            let parsed = QueryFilterParser.parse(query, now: now)
+            let results = try engine.search(parsed: parsed)
+            #expect(results.map(\.id) == ["recent"])
+        }
+    }
+}

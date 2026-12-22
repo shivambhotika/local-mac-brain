@@ -14,12 +14,14 @@ public struct UndoRow: Identifiable, Equatable {
     public let fileName: String
     public let summary: String
     public let status: UndoRowStatus
+    public let wasCreated: Bool
 
-    public init(id: String, fileName: String, summary: String, status: UndoRowStatus) {
+    public init(id: String, fileName: String, summary: String, status: UndoRowStatus, wasCreated: Bool = false) {
         self.id = id
         self.fileName = fileName
         self.summary = summary
         self.status = status
+        self.wasCreated = wasCreated
     }
 }
 
@@ -29,14 +31,16 @@ public enum ConflictChoice: String, Equatable {
     case replace = "Replace"
     case leaveIt = "Leave it"
     // Edited since
-    case moveBackKeepEdits = "Move it back, keep edits"
+    case moveBackKeepEdits = "Keep edits"
+    case restoreSnapshot = "Replace with snapshot"
+    case trashEditedCopy = "Move edited copy to Trash"
 
-    public static func defaults(for status: UndoRowStatus) -> [ConflictChoice] {
+    public static func defaults(for status: UndoRowStatus, wasCreated: Bool = false) -> [ConflictChoice] {
         switch status {
         case .nameTaken:
             [.keepBoth, .replace, .leaveIt]
         case .editedSince:
-            [.moveBackKeepEdits, .leaveIt]
+            [.moveBackKeepEdits, wasCreated ? .trashEditedCopy : .restoreSnapshot]
         default:
             []
         }
@@ -68,16 +72,18 @@ public struct UndoSheetView: View {
         self.onUndo = onUndo
     }
 
-    /// Files that will actually be undone: ready rows plus conflicts not resolved as "leave it".
+    /// Ready rows and conflicts that will change a file.
     private var undoableCount: Int {
         rows.filter { row in
             switch row.status {
             case .ready:
-                true
+                return true
             case .nameTaken, .editedSince:
-                choices[row.id] != .leaveIt
+                let available = ConflictChoice.defaults(for: row.status, wasCreated: row.wasCreated)
+                let choice = choices[row.id] ?? available.first ?? .leaveIt
+                return choice != .leaveIt && choice != .moveBackKeepEdits
             case .unavailable:
-                false
+                return false
             }
         }.count
     }
@@ -167,10 +173,10 @@ public struct UndoSheetView: View {
                         }
                         Spacer()
                         Picker("", selection: Binding(
-                            get: { choices[row.id] ?? ConflictChoice.defaults(for: row.status).first ?? .leaveIt },
+                            get: { choices[row.id] ?? ConflictChoice.defaults(for: row.status, wasCreated: row.wasCreated).first ?? .leaveIt },
                             set: { choices[row.id] = $0 }
                         )) {
-                            ForEach(ConflictChoice.defaults(for: row.status), id: \.self) { choice in
+                            ForEach(ConflictChoice.defaults(for: row.status, wasCreated: row.wasCreated), id: \.self) { choice in
                                 Text(choice.rawValue).tag(choice)
                             }
                         }

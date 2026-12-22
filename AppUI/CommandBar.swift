@@ -45,8 +45,9 @@ public final class CommandBarPanel: NSPanel {
             return
         }
         let size = frame.size
-        let x = frame.midX - 380
-        let y = frame.maxY - size.height * 0.2 - 200
+        let x = frame.midX - self.frame.width / 2
+        let top = frame.maxY - size.height * 0.2
+        let y = max(frame.minY, top - self.frame.height)
         setFrameOrigin(NSPoint(x: x, y: y))
     }
 }
@@ -114,6 +115,15 @@ public final class CommandBarController {
         isVisible = true
     }
 
+    public func resize(wide: Bool) {
+        guard let panel else { return }
+        let width: CGFloat = wide ? 1100 : 760
+        if panel.frame.width != width {
+            panel.setContentSize(NSSize(width: width, height: 500))
+            panel.positionOnActiveScreen()
+        }
+    }
+
     public func dismiss() {
         guard let panel else {
             return
@@ -127,6 +137,7 @@ public final class CommandBarController {
                 panel.animator().alphaValue = 0
             }, completionHandler: {
                 Task { @MainActor in
+                    guard self.isVisible == false else { return }
                     panel.orderOut(nil)
                     panel.alphaValue = 1
                 }
@@ -188,6 +199,10 @@ public struct CommandBarView: View {
     let onSubmit: () -> Void
     let onReveal: () -> Void
     let onActions: () -> Void
+    let isEmbedded: Bool
+    let onTogglePreview: () -> Void
+    @FocusState private var queryFocused: Bool
+    @FocusState private var focusedRow: Int?
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
@@ -201,7 +216,9 @@ public struct CommandBarView: View {
         toast: String?,
         onSubmit: @escaping () -> Void,
         onReveal: @escaping () -> Void,
-        onActions: @escaping () -> Void
+        onActions: @escaping () -> Void,
+        isEmbedded: Bool = false,
+        onTogglePreview: @escaping () -> Void = {}
     ) {
         _query = query
         _selection = selection
@@ -213,6 +230,8 @@ public struct CommandBarView: View {
         self.onSubmit = onSubmit
         self.onReveal = onReveal
         self.onActions = onActions
+        self.isEmbedded = isEmbedded
+        self.onTogglePreview = onTogglePreview
     }
 
     public var body: some View {
@@ -223,12 +242,12 @@ public struct CommandBarView: View {
             Divider().overlay(DesignSystem.hairline)
             footer
         }
-        .frame(width: 760)
-        .background(panelBackground)
+        .frame(width: 760, height: 500)
+        .background { if !isEmbedded { panelBackground } }
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(DesignSystem.hairline, lineWidth: 1)
+                .strokeBorder(isEmbedded ? .clear : DesignSystem.hairline, lineWidth: 1)
         )
     }
 
@@ -263,6 +282,9 @@ public struct CommandBarView: View {
             TextField("Search files", text: $query)
                 .textFieldStyle(.plain)
                 .font(DesignSystem.queryFont)
+                .focused($queryFocused)
+                .onAppear { queryFocused = true }
+                .onSubmit(onSubmit)
                 .accessibilityLabel(Text("Search query"))
             Spacer()
             ForEach(tokens) { token in
@@ -283,37 +305,61 @@ public struct CommandBarView: View {
 
     // MARK: - Results
 
-    /// Rows flattened with a stable global index so keyboard selection maps to rows
-    /// deterministically, regardless of group boundaries.
-    /// Stable global row indices by row id, so keyboard selection maps deterministically
-    /// regardless of group boundaries.
-    private var flatIndexByRowID: [String: Int] {
-        var output: [String: Int] = [:]
-        var index = 0
-        for group in groups {
-            for row in group.rows {
-                output[row.id] = index
-                index += 1
-            }
-        }
-        return output
-    }
-
     private var resultsList: some View {
-        ScrollView {
-            LazyVStack(spacing: 0) {
-                ForEach(indexedGroups, id: \.label) { group in
-                    Section {
-                        ForEach(group.rows) { indexed in
-                            rowView(indexed.row, selected: selection == indexed.index)
-                        }
-                    } header: {
-                        sectionLabel(group.label)
+        Group {
+            if groups.isEmpty {
+                VStack(alignment: .leading, spacing: 11) {
+                    if query.isEmpty {
+                        Text("Search files and their contents").font(.system(size: 15, weight: .medium))
+                        Label("?  Ask with citations", systemImage: "quote.bubble")
+                        Label(">  Preview a file chore", systemImage: "arrow.right.square")
+                    } else {
+                        Text("No matching files").font(.system(size: 15, weight: .medium))
+                        Text("Try a shorter query or remove a filter.")
                     }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 22)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(indexedGroups, id: \.label) { group in
+                                Section {
+                                    ForEach(group.rows) { indexed in
+                                        rowView(indexed.row, selected: selection == indexed.index)
+                                            .id(indexed.index)
+                                            .contentShape(Rectangle())
+                                            .onTapGesture(count: 2) { selection = indexed.index; onSubmit() }
+                                            .onTapGesture {
+                                                selection = indexed.index
+                                                focusedRow = indexed.index
+                                            }
+                                            .focusable()
+                                            .focused($focusedRow, equals: indexed.index)
+                                            .onKeyPress(.space) {
+                                                selection = indexed.index
+                                                onTogglePreview()
+                                                return .handled
+                                            }
+                                            .onKeyPress(.return) {
+                                                selection = indexed.index
+                                                onSubmit()
+                                                return .handled
+                                            }
+                                    }
+                                } header: {
+                                    sectionLabel(group.label)
+                                }
+                            }
+                        }
+                    }
+                    .onChange(of: selection) { _, index in proxy.scrollTo(index) }
                 }
             }
         }
-        .frame(maxHeight: 400)
+        .frame(maxHeight: .infinity)
     }
 
     /// Groups with stable global row indices baked in, so keyboard selection maps
@@ -455,17 +501,28 @@ public struct ActionPanelItem: Identifiable, Sendable {
 
 public struct ActionPanelView: View {
     let items: [ActionPanelItem]
-    let filter: String
+    @State private var filter: String
+    @FocusState private var filterFocused: Bool
     let onSelect: (ActionPanelItem) -> Void
 
     public init(items: [ActionPanelItem], filter: String, onSelect: @escaping (ActionPanelItem) -> Void) {
         self.items = items
-        self.filter = filter
+        self._filter = State(initialValue: filter)
         self.onSelect = onSelect
     }
 
     public var body: some View {
         VStack(spacing: 0) {
+            TextField("Find an action", text: $filter)
+                .textFieldStyle(.plain)
+                .padding(12)
+                .focused($filterFocused)
+                .onAppear { filterFocused = true }
+                .onSubmit { if let item = filteredItems.first { onSelect(item) } }
+            Divider()
+            if filteredItems.isEmpty {
+                Text("No matching actions").foregroundStyle(.secondary).padding(12)
+            }
             ForEach(filteredItems) { item in
                 if item.isDividerBefore {
                     Divider().overlay(DesignSystem.hairline).padding(.vertical, 4)

@@ -28,26 +28,53 @@ public struct SearchEngine: Sendable {
     /// Searches file names and paths. Designed for the Command Bar: fast enough to run
     /// per keystroke on a 50k-file index (indexed LIKE prefix scan plus a bounded scan).
     public func search(query: String, limit: Int = 24) throws -> [FileSearchResult] {
-        let trimmed = query.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty else {
-            return []
-        }
-        let terms = trimmed.lowercased().split(separator: " ").map(String.init)
-        // FTS5 prefix query: each term must appear as a token prefix in the name or path.
-        // Quoting each term keeps user input from becoming query syntax.
+        let parsed = ParsedQuery(freeText: query)
+        guard !parsed.isEmptySearch else { return [] }
+        return try search(parsed: parsed, limit: limit)
+    }
+
+    public func recentFiles(limit: Int = 24) throws -> [FileSearchResult] {
+        try search(parsed: ParsedQuery(freeText: ""), limit: limit)
+    }
+
+    public func search(parsed: ParsedQuery, limit: Int = 24) throws -> [FileSearchResult] {
+        let terms = parsed.freeText.split(whereSeparator: \.isWhitespace).map(String.init)
         let matchQuery = terms
-            .map { "\"\($0.replacingOccurrences(of: "\"", with: ""))*\"" }
+            .map { "\"\($0.replacingOccurrences(of: "\"", with: "\"\""))*\"" }
             .joined(separator: " ")
+        var filters = ["files.is_deleted = 0"]
+        var arguments: StatementArguments = []
+        if !terms.isEmpty {
+            filters.append("files_fts MATCH ?")
+            arguments += [matchQuery]
+        }
+        if let kind = parsed.kindFilter {
+            filters.append("lower(files.file_extension) = ?")
+            arguments += [kind]
+        }
+        if let folder = parsed.folderFilter {
+            filters.append("instr(lower(files.current_path), ?) > 0")
+            arguments += [folder.lowercased()]
+        }
+        if let after = parsed.modifiedAfter {
+            filters.append("files.modified_at >= ?")
+            arguments += [after]
+        }
+        if let before = parsed.modifiedBefore {
+            filters.append("files.modified_at < ?")
+            arguments += [before]
+        }
+        arguments += [limit]
+        let join = terms.isEmpty ? "" : "JOIN files_fts ON files.rowid = files_fts.rowid"
+        let ordering = terms.isEmpty ? "files.modified_at DESC, files.file_name" : "length(files.file_name), files.file_name"
         return try database.queue.read { db in
             let rows = try Row.fetchAll(db, sql: """
                 SELECT files.id, files.file_name, files.current_path, files.file_extension, files.byte_size
-                FROM files_fts
-                JOIN files ON files.rowid = files_fts.rowid
-                WHERE files_fts MATCH ?
-                AND files.is_deleted = 0
-                ORDER BY length(files.file_name), files.file_name
+                FROM files \(join)
+                WHERE \(filters.joined(separator: " AND "))
+                ORDER BY \(ordering)
                 LIMIT ?
-                """, arguments: [matchQuery, limit])
+                """, arguments: arguments)
             return rows.map { row in
                 let name: String = row["file_name"]
                 return FileSearchResult(
@@ -71,17 +98,21 @@ public struct SearchEngine: Sendable {
 
     static func matchRanges(in name: String, terms: [String]) -> [Range<String.Index>] {
         var ranges: [Range<String.Index>] = []
-        let lowercased = name.lowercased()
-        for term in terms {
-            var searchStart = lowercased.startIndex
-            while let range = lowercased.range(of: term, range: searchStart..<lowercased.endIndex) {
+        for term in terms where !term.isEmpty {
+            var searchStart = name.startIndex
+            while let range = name.range(of: term, options: [.caseInsensitive, .diacriticInsensitive], range: searchStart..<name.endIndex) {
                 ranges.append(range)
                 searchStart = range.upperBound
-                if ranges.count > 8 {
-                    return ranges
-                }
             }
         }
-        return ranges
+        var merged: [Range<String.Index>] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            if let last = merged.last, range.lowerBound <= last.upperBound {
+                merged[merged.count - 1] = last.lowerBound..<max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return Array(merged.prefix(8))
     }
 }

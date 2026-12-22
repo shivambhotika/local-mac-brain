@@ -6,13 +6,14 @@ public enum DesignSystem {
     // MARK: - Colour tokens
 
     /// "ore" accent — fills in both modes, text in dark mode.
-    public static let ore = Color(red: 0xF5 / 255.0, green: 0xB8 / 255.0, blue: 0x4A / 255.0)
+    public static let ore = Color(light: Color(red: 0.788, green: 0.604, blue: 0.180), dark: oreDark)
+    private static let oreDark = Color(red: 0.898, green: 0.722, blue: 0.294)
 
     /// Light-mode accessible accent text (#9A5B0B, 4.5:1 on canvas).
     public static let oreLightText = Color(red: 0x9A / 255.0, green: 0x5B / 255.0, blue: 0x0B / 255.0)
 
     /// Accent for text: adapts per mode so body contrast stays above 4.5:1.
-    public static let accentText = Color(light: oreLightText, dark: ore)
+    public static let accentText = Color(light: oreLightText, dark: oreDark)
 
     /// Window background behind content: #0B0B0D dark, #F5F5F7 light.
     public static let canvas = Color(light: Color(red: 0xF5 / 255.0, green: 0xF5 / 255.0, blue: 0xF7 / 255.0),
@@ -33,7 +34,7 @@ public enum DesignSystem {
     // MARK: - Type tokens
 
     public static let bodyFont = Font.system(size: 13)
-    public static let queryFont = Font.system(size: 19)
+    public static let queryFont = Font.system(size: 20)
     public static let sectionLabelFont = Font.system(size: 11, weight: .semibold)
     public static let windowTitleFont = Font.system(size: 15, weight: .semibold)
     public static let firstRunTitleFont = Font.system(size: 24, weight: .bold)

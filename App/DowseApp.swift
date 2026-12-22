@@ -10,6 +10,14 @@ import DesignSystem
 enum AppServices {
     static var state: DowseAppState?
     static var hotkeyManager: HotkeyManager?
+
+    @discardableResult
+    static func registerShortcut(_ preset: String) -> Bool {
+        let shortcut: HotkeyManager.Hotkey = preset == "controlOptionSpace" ? .controlOptionSpace : .optionSpace
+        guard hotkeyManager?.register(shortcut) == .registered else { return false }
+        UserDefaults.standard.set(preset, forKey: "dowse.hotkey")
+        return true
+    }
     #if DEBUG
     static var fixtureConfiguration: FixtureCapture.Configuration?
     #endif
@@ -111,10 +119,10 @@ final class DowseAppDelegate: NSObject, NSApplicationDelegate, ObservableObject 
                 self?.toggleCommandBar()
             }
         }
-        let result = manager.register(.optionSpace)
         AppServices.hotkeyManager = manager
-        if result == .conflict {
-            _ = manager.register(.controlOptionSpace)
+        let preset = UserDefaults.standard.string(forKey: "dowse.hotkey") ?? "optionSpace"
+        if !AppServices.registerShortcut(preset) {
+            AppServices.registerShortcut(preset == "optionSpace" ? "controlOptionSpace" : "optionSpace")
         }
     }
 
@@ -130,7 +138,11 @@ final class DowseAppDelegate: NSObject, NSApplicationDelegate, ObservableObject 
             guard let host = self?.commandBarHost else {
                 return AnyView(EmptyView())
             }
-            return AnyView(CommandBarContainerView(host: host))
+            return AnyView(CommandBarContainerView(host: host, onDismiss: { [weak self] in
+                self?.commandBarController.dismiss()
+            }, onResize: { [weak self] wide in
+                self?.commandBarController.resize(wide: wide)
+            }))
         }
     }
 }
@@ -158,10 +170,24 @@ final class CommandBarHost: ObservableObject {
 /// Full live container bridging hybrid search, split preview, `?` Ask, `>` Do,
 /// and ⌘Z undo into the Command Bar.
 struct CommandBarContainerView: View {
-    @ObservedObject var host: CommandBarHost
+    let host: CommandBarHost
+    @ObservedObject private var state: DowseAppState
+    let onDismiss: () -> Void
+    let onResize: (Bool) -> Void
     @State private var showingActions = false
+    @State private var pendingTrash: URL?
+    @State private var citation: AskResponse.Source?
+    @State private var undo: HistoryView.UndoSheetModel?
+    @State private var actionError: String?
+    @FocusState private var modeInputFocused: Bool
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
 
-    private var state: DowseAppState { host.state }
+    init(host: CommandBarHost, onDismiss: @escaping () -> Void = {}, onResize: @escaping (Bool) -> Void = { _ in }) {
+        self.host = host
+        _state = ObservedObject(wrappedValue: host.state)
+        self.onDismiss = onDismiss
+        self.onResize = onResize
+    }
 
     private struct UnifiedItem: Identifiable {
         let id: String
@@ -208,7 +234,12 @@ struct CommandBarContainerView: View {
                 ))
             }
         }
-        return output
+        guard let first = output.first else { return [] }
+        let remainder = output.dropFirst()
+        func isScreenshot(_ item: UnifiedItem) -> Bool {
+            FileKindVisuals.iconAndTint(for: item.fileName).icon == "camera.viewfinder"
+        }
+        return [first] + remainder.filter { !isScreenshot($0) } + remainder.filter(isScreenshot)
     }
 
     private var selectedItem: UnifiedItem? {
@@ -219,7 +250,7 @@ struct CommandBarContainerView: View {
 
     var body: some View {
         let items = unifiedItems
-        VStack(spacing: 0) {
+        HStack(spacing: 0) {
             if host.mode == .search {
                 HStack(spacing: 0) {
                     CommandBarView(
@@ -238,7 +269,9 @@ struct CommandBarContainerView: View {
                         toast: state.toastMessage,
                         onSubmit: { openSelection(items) },
                         onReveal: { revealSelection(items) },
-                        onActions: { showingActions.toggle() }
+                        onActions: { showingActions.toggle() },
+                        isEmbedded: true,
+                        onTogglePreview: { state.showPreview.toggle() }
                     )
                     if state.showPreview, let selected = selectedItem {
                         Divider().overlay(DesignSystem.hairline)
@@ -252,7 +285,7 @@ struct CommandBarContainerView: View {
                             onOpen: { NSWorkspace.shared.open(URL(fileURLWithPath: selected.path)) },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: selected.path)]) }
                         )
-                        .frame(width: 340, height: 480)
+                        .frame(width: 339, height: 500)
                     }
                 }
             } else {
@@ -270,25 +303,30 @@ struct CommandBarContainerView: View {
                             host.mode == .ask ? "Ask across your files…" : "Describe a file chore…",
                             text: Binding(
                                 get: { state.query },
-                                set: { state.query = $0 }
+                                set: { state.query = $0; state.search() }
                             )
                         )
                         .textFieldStyle(.plain)
                         .font(DesignSystem.queryFont)
+                        .focused($modeInputFocused)
+                        .onAppear { modeInputFocused = true }
                         .onSubmit {
                             if host.mode == .ask {
                                 state.runAsk()
+                            } else if state.doPreview != nil {
+                                state.executeCurrentChore()
                             } else {
                                 state.buildChorePreview()
                             }
                         }
                         Spacer()
-                        Button(host.mode == .ask ? "Ask ↵" : "Preview ↵") {
-                            if host.mode == .ask { state.runAsk() }
-                            else { state.buildChorePreview() }
+                        if host.mode == .ask || state.doPreview == nil {
+                            Button(host.mode == .ask ? "Ask" : "Preview") {
+                                if host.mode == .ask { state.runAsk() }
+                                else { state.buildChorePreview() }
+                            }
+                            .controlSize(.small)
                         }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
                     }
                     .padding(.horizontal, 16)
                     .frame(height: 60)
@@ -300,9 +338,7 @@ struct CommandBarContainerView: View {
                             isLoading: state.askIsLoading,
                             response: state.askResponse,
                             tierLabel: state.askTierLabel,
-                            onOpenSource: { source in
-                                NSWorkspace.shared.open(URL(fileURLWithPath: source.path))
-                            },
+                            onOpenSource: { citation = $0 },
                             onSearchFile: { fileName in
                                 state.query = fileName
                                 state.search()
@@ -321,25 +357,94 @@ struct CommandBarContainerView: View {
                             }
                         )
                     }
+                    Spacer(minLength: 0)
+                    Divider().overlay(DesignSystem.hairline)
+                    HStack {
+                        Label(state.toastMessage ?? state.statusText, systemImage: "circle.fill")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        if state.lastBatchID != nil {
+                            Button("Undo") { showUndo() }.keyboardShortcut("z", modifiers: .command)
+                        }
+                    }
+                    .padding(.horizontal, 16).frame(height: 40)
                 }
-                .frame(width: 760)
-                .background(.regularMaterial)
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(DesignSystem.hairline, lineWidth: 1)
-                )
+                .frame(width: 760, height: 500)
+                if host.mode == .ask, let source = citation {
+                    Divider().overlay(DesignSystem.hairline)
+                    SplitPreviewView(
+                        path: source.path, fileName: source.fileName, snippet: nil,
+                        pageNumber: source.pageNumber, lineStart: source.lineStart,
+                        mediaTimestampMs: source.mediaTimestampMs,
+                        onOpen: { NSWorkspace.shared.open(URL(fileURLWithPath: source.path)) },
+                        onReveal: { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: source.path)]) }
+                    )
+                    .frame(width: 339, height: 500)
+                }
             }
         }
+        .frame(height: 500)
+        .background {
+            if reduceTransparency { DesignSystem.panelSolid } else { Rectangle().fill(.regularMaterial) }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: 16))
+        .overlay(RoundedRectangle(cornerRadius: 16).strokeBorder(DesignSystem.hairline))
+        .onChange(of: wide, initial: true) { _, value in onResize(value) }
+        .onChange(of: state.query) { _, _ in citation = nil }
+        .onExitCommand {
+            if showingActions { showingActions = false }
+            else if citation != nil { citation = nil }
+            else if state.showPreview && host.mode == .search { state.showPreview = false }
+            else if state.doPreview != nil { state.doPreview = nil; state.doPlan = nil }
+            else { onDismiss() }
+        }
+        .background {
+            Group {
+                Button("Actions") { if host.mode == .search, selectedItem != nil { showingActions.toggle() } }
+                    .keyboardShortcut("k", modifiers: .command)
+                Button("Reveal") { revealSelection(items) }
+                    .keyboardShortcut(.return, modifiers: .command)
+                Button("Undo") { showUndo() }
+                    .keyboardShortcut("z", modifiers: .command)
+                Button("Move") { handleAction("move") }
+                    .keyboardShortcut("m", modifiers: .command)
+                Button("Trash") { handleAction("trash") }
+                    .keyboardShortcut(.delete, modifiers: .command)
+            }.opacity(0).accessibilityHidden(true).frame(width: 0, height: 0)
+        }
+        .sheet(item: $undo) { model in
+            UndoSheetContainer(state: state, batchID: model.id, batchName: model.batchName) {
+                undo = nil
+                state.search()
+            }
+        }
+        .confirmationDialog("Move to Trash?", isPresented: Binding(
+            get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } }
+        ), presenting: pendingTrash) { url in
+            Button("Move to Trash", role: .destructive) {
+                do {
+                    state.lastBatchID = try state.ledger.executeTrash([TrashPlan(source: url)], intentDescription: "Trash \(url.lastPathComponent)")
+                    state.showToast("Moved \(url.lastPathComponent) to Trash. ⌘Z to undo.")
+                    state.search()
+                } catch { actionError = error.localizedDescription }
+            }
+        } message: { url in
+            Text("\((url.path as NSString).abbreviatingWithTildeInPath) → Trash. You can undo this in History.")
+        }
+        .alert("File action unavailable", isPresented: Binding(
+            get: { actionError != nil }, set: { if !$0 { actionError = nil } }
+        )) {
+            Button("OK", role: .cancel) { actionError = nil }
+        } message: { Text(actionError ?? "") }
         .popover(isPresented: $showingActions, arrowEdge: .bottom) {
             ActionPanelView(items: ActionPanelItem.standard, filter: "") { item in
                 showingActions = false
-                handleAction(item, items: items)
+                handleAction(item.id)
             }
         }
-        .onKeyPress(.space) {
+        .onKeyPress(.rightArrow) {
             guard host.mode == .search, !items.isEmpty else { return .ignored }
-            state.showPreview.toggle()
+            state.showPreview = true
             return .handled
         }
         .onKeyPress(.downArrow) {
@@ -352,6 +457,20 @@ struct CommandBarContainerView: View {
             state.selection = max(0, state.selection - 1)
             return .handled
         }
+    }
+
+    private var wide: Bool {
+        (host.mode == .search && state.showPreview && selectedItem != nil)
+            || (host.mode == .ask && citation != nil)
+    }
+
+    private func showUndo() {
+        guard let summaries = try? state.ledger.recentBatches(),
+              let batch = summaries.first(where: { !$0.isReverted }) else {
+            state.showToast("Nothing to undo.")
+            return
+        }
+        undo = HistoryView.UndoSheetModel(id: batch.id, batchName: batch.intentDescription)
     }
 
     private func resultGroups(_ items: [UnifiedItem]) -> [(label: String, rows: [CommandBarRow])] {
@@ -384,10 +503,10 @@ struct CommandBarContainerView: View {
         return groups
     }
 
-    private func handleAction(_ action: ActionPanelItem, items: [UnifiedItem]) {
+    private func handleAction(_ id: String) {
         guard let selected = selectedItem else { return }
         let url = URL(fileURLWithPath: selected.path)
-        switch action.id {
+        switch id {
         case "open": NSWorkspace.shared.open(url)
         case "reveal": NSWorkspace.shared.activateFileViewerSelecting([url])
         case "quicklook": state.showPreview.toggle()
@@ -398,12 +517,21 @@ struct CommandBarContainerView: View {
         case "ask":
             state.query = "? Tell me about \(selected.fileName)"
             state.runAsk()
+        case "move":
+            let panel = NSOpenPanel()
+            panel.canChooseFiles = false
+            panel.canChooseDirectories = true
+            panel.prompt = "Preview Move"
+            guard panel.runModal() == .OK, let destination = panel.url else { return }
+            do {
+                let plan = ChorePlan.move(files: [url], destination: destination)
+                let preview = try state.choreExecutor.preview(plan)
+                state.query = "> move \(selected.fileName)"
+                state.doPlan = plan
+                state.doPreview = preview
+            } catch { actionError = error.localizedDescription }
         case "trash":
-            if let batchID = try? state.ledger.executeTrash([TrashPlan(source: url)], intentDescription: "Trash \(selected.fileName)") {
-                state.lastBatchID = batchID
-                state.showToast("Moved \(selected.fileName) to Trash. ⌘Z to undo.")
-                state.search()
-            }
+            pendingTrash = url
         default:
             break
         }
@@ -427,7 +555,7 @@ struct CommandBarContainerView: View {
 /// Main window: sidebar shell with all five live views.
 struct DowseMainWindow: View {
     @ObservedObject var state: DowseAppState
-    @State private var selection: SidebarItem? = .cleanup
+    @State private var selection: SidebarItem? = .inbox
     @State private var showingFirstRun = false
 
     var body: some View {
@@ -436,7 +564,8 @@ struct DowseMainWindow: View {
             inboxCount: state.watchedFolders.count,
             reclaimableText: state.reclaimableText,
             watchedFolders: state.watchedFolders,
-            searchableCount: state.searchableCount
+            searchableCount: state.searchableCount,
+            indexingStatus: state.indexingProgressText
         ) { item in
             switch item {
             case .inbox:

@@ -42,10 +42,18 @@ struct DowseSettingsView: View {
                     )
                 }
             )
-            .onAppear { state.loadNetworkLog() }
+            .task {
+                while !Task.isCancelled {
+                    state.loadNetworkLog()
+                    try? await Task.sleep(for: .seconds(2))
+                }
+            }
             .tabItem { Label("Network", systemImage: "network") }
+
+            PhoneSettingsTab()
+                .tabItem { Label("Phone", systemImage: "iphone") }
         }
-        .frame(minWidth: 660, minHeight: 440)
+        .frame(minWidth: 720, minHeight: 460)
     }
 }
 
@@ -349,8 +357,9 @@ private struct ModelsSettingsTab: View {
 
 private struct ShortcutsSettingsTab: View {
     let onSelectHotkey: (HotkeyManager.Hotkey) -> HotkeyManager.RegistrationResult
-    @State private var selectedPreset = "optionSpace"
+    @AppStorage("dowse.hotkey") private var selectedPreset = "optionSpace"
     @State private var statusMessage: String?
+    @State private var attemptedConflict = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -368,7 +377,7 @@ private struct ShortcutsSettingsTab: View {
             if let statusMessage {
                 Text(statusMessage)
                     .font(.system(size: 12))
-                    .foregroundStyle(statusMessage.contains("registered") ? .green : .orange)
+                    .foregroundStyle(attemptedConflict ? .orange : .green)
             }
             Spacer()
         }
@@ -383,6 +392,7 @@ private struct ShortcutsSettingsTab: View {
             Spacer()
             Button(selectedPreset == id ? "Active" : "Use") {
                 let result = onSelectHotkey(hotkey)
+                attemptedConflict = result == .conflict
                 if result == .registered {
                     selectedPreset = id
                     statusMessage = "\(hotkey.displayString) registered."
@@ -395,5 +405,34 @@ private struct ShortcutsSettingsTab: View {
         .padding(10)
         .background(Color.primary.opacity(0.03))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+}
+
+
+private struct PhoneSettingsTab: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 15) {
+            Text("Phone").font(DesignSystem.windowTitleFont)
+            Text("Use Dowse on your phone to search, ask, and send items to the Mac Inbox.")
+                .foregroundStyle(.secondary)
+            Divider()
+            HStack(alignment: .top, spacing: 14) {
+                Image(systemName: "laptopcomputer.and.iphone")
+                    .font(.system(size: 28, weight: .light)).foregroundStyle(DesignSystem.accentText)
+                    .symbolRenderingMode(.monochrome)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 5) {
+                    Text("Pairing unavailable").font(.headline)
+                    Text("This build has no local pairing service. Open the sample library on iOS or Android to explore the companion.")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+            Spacer()
+        }
+        .padding(20)
+        .background(DesignSystem.canvas)
     }
 }

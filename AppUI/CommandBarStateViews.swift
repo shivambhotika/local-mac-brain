@@ -189,19 +189,22 @@ public struct DoPreviewView: View {
     public let isRunning: Bool
     public let onRun: () -> Void
     public let onCancel: () -> Void
+    public let runTitle: String
 
     public init(
         preview: ChorePreview?,
         errorMessage: String?,
         isRunning: Bool,
         onRun: @escaping () -> Void,
-        onCancel: @escaping () -> Void
+        onCancel: @escaping () -> Void,
+        runTitle: String = "Run Chore"
     ) {
         self.preview = preview
         self.errorMessage = errorMessage
         self.isRunning = isRunning
         self.onRun = onRun
         self.onCancel = onCancel
+        self.runTitle = runTitle
     }
 
     public var body: some View {
@@ -241,7 +244,7 @@ public struct DoPreviewView: View {
 
                     ScrollView {
                         VStack(spacing: 4) {
-                            ForEach(Array(preview.rows.prefix(40).enumerated()), id: \.offset) { _, row in
+                            ForEach(Array(preview.rows.enumerated()), id: \.offset) { _, row in
                                 HStack(spacing: 8) {
                                     Text((row.sourcePath as NSString).lastPathComponent)
                                         .font(.system(size: 12))
@@ -278,8 +281,8 @@ public struct DoPreviewView: View {
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
                         Spacer()
-                        Button("Cancel", action: onCancel)
-                        Button(isRunning ? "Running…" : "Run Chore") {
+                        Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                        Button(isRunning ? "Running…" : runTitle) {
                             onRun()
                         }
                         .buttonStyle(.borderedProminent)

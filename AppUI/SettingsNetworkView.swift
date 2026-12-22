@@ -40,7 +40,7 @@ public struct SettingsNetworkView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Network")
                         .font(DesignSystem.windowTitleFont)
-                    Text("Dowse phones home only for the reasons below, and only when you ask.")
+                    Text("Review requests allowed or blocked by Dowse.")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -70,6 +70,7 @@ public struct SettingsNetworkView: View {
                     Text("Purpose").frame(width: 110, alignment: .leading)
                     Text("Host")
                     Spacer()
+                    Text("Outcome").frame(width: 75, alignment: .leading)
                     Text("Bytes").frame(width: 70, alignment: .trailing)
                 }
                 .font(DesignSystem.sectionLabelFont)
@@ -87,9 +88,10 @@ public struct SettingsNetworkView: View {
                         Text(entry.host)
                             .font(DesignSystem.monoFont)
                         Spacer()
-                        Image(systemName: entry.wasAllowed ? "checkmark.circle" : "xmark.circle")
+                        Label(entry.wasAllowed ? "Allowed" : "Denied",
+                              systemImage: entry.wasAllowed ? "checkmark.circle" : "xmark.circle")
                             .foregroundStyle(entry.wasAllowed ? .green : .red)
-                            .accessibilityLabel(Text(entry.wasAllowed ? "Allowed" : "Denied"))
+                            .frame(width: 75, alignment: .leading)
                         Text(entry.bytesText)
                             .font(DesignSystem.monoFont)
                             .frame(width: 70, alignment: .trailing)

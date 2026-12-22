@@ -19,7 +19,7 @@ public struct FirstRunFolder: Identifiable, Equatable {
     }
 }
 
-/// First run flow: three steps in one centred window. Voice is short and literal (§8).
+/// One attached sheet for folder selection, local intelligence, and shortcut setup.
 public struct FirstRunView: View {
     @Binding var step: Int
     @Binding var folders: [FirstRunFolder]
@@ -30,6 +30,9 @@ public struct FirstRunView: View {
     let onStart: () -> Void
     let onChangeHotkey: () -> Void
     let onFinish: () -> Void
+    var askRuntime: String
+    var semanticAvailable: Bool
+    var setupError: String?
 
     public init(
         step: Binding<Int>,
@@ -40,7 +43,10 @@ public struct FirstRunView: View {
         onAddFolder: @escaping () -> Void,
         onStart: @escaping () -> Void,
         onChangeHotkey: @escaping () -> Void,
-        onFinish: @escaping () -> Void
+        onFinish: @escaping () -> Void,
+        askRuntime: String = "Local cited extraction",
+        semanticAvailable: Bool = true,
+        setupError: String? = nil
     ) {
         _step = step
         _folders = folders
@@ -51,154 +57,134 @@ public struct FirstRunView: View {
         self.onStart = onStart
         self.onChangeHotkey = onChangeHotkey
         self.onFinish = onFinish
+        self.askRuntime = askRuntime
+        self.semanticAvailable = semanticAvailable
+        self.setupError = setupError
     }
 
     public var body: some View {
-        VStack(spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label("Set up Dowse", systemImage: "scope")
+                    .font(.system(size: 13, weight: .semibold))
+                Spacer()
+                Text("Step \(step) of 3")
+                    .font(DesignSystem.sectionLabelFont).foregroundStyle(.secondary)
+            }
+            .padding(.bottom, 26)
+
             Group {
                 switch step {
-                case 1: welcomeStep
-                case 2: foldersStep
+                case 1: foldersStep
+                case 2: intelligenceStep
                 default: shortcutStep
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .frame(width: 520, height: 480)
-        .background(DesignSystem.canvas)
-    }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
 
-    // MARK: - Step 1: welcome + privacy promise, one screen, one button
-
-    private var welcomeStep: some View {
-        VStack(spacing: 16) {
-            Spacer()
-            Text("Dowse")
-                .font(.system(size: 40, weight: .bold))
-                .tracking(-1.4) // wordmark: system font bold, letter-spacing -1.4 at 40pt
-            Text("Finds anything on your Mac and tidies it up.\nEvery change is previewed and undoable.")
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-            Text("Nothing leaves your Mac.")
-                .font(.system(size: 13, weight: .medium))
-            Spacer()
-            Button {
-                step = 2
-            } label: {
-                Text("Continue")
-            }
-            .buttonStyle(DesignSystem.PrimaryButtonStyle())
-            .keyboardShortcut(.defaultAction)
-            .padding(.bottom, 28)
-        }
-        .padding(.horizontal, 40)
-    }
-
-    // MARK: - Step 2: folders checklist with counts and time estimates
-
-    private var foldersStep: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Text("Choose what to search")
-                .font(DesignSystem.firstRunTitleFont)
-                .padding(.bottom, 4)
-            Text("You can search while indexing runs.")
-                .font(.system(size: 12))
-                .foregroundStyle(.secondary)
-                .padding(.bottom, 16)
-
-            ForEach($folders) { $folder in
-                HStack {
-                    Toggle("", isOn: $folder.isIncluded)
-                        .toggleStyle(.checkbox)
-                        .accessibilityLabel(Text("Include \(folder.name)"))
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(folder.name)
-                            .font(DesignSystem.bodyFont)
-                        Text(folder.path)
-                            .font(DesignSystem.monoFont)
-                            .foregroundStyle(.tertiary)
-                    }
-                    Spacer()
-                    Text("\(folder.fileCountText) · \(folder.estimateText)")
-                        .font(DesignSystem.monoFont)
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 5)
+            if let setupError {
+                Label(setupError, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
+                    .padding(.bottom, 10)
             }
 
-            Button(action: onAddFolder) {
-                Label("Add a folder or drive…", systemImage: "plus")
-                    .font(DesignSystem.bodyFont)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(DesignSystem.accentText)
-            .padding(.vertical, 8)
-
-            Toggle(isOn: $semanticSearchEnabled) {
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Search by meaning, not just words")
-                        .font(DesignSystem.bodyFont)
-                    Text("Downloads 865 MB once. Runs on this Mac.")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .padding(.vertical, 8)
-
-            Spacer()
+            Divider().padding(.bottom, 15)
             HStack {
+                if step > 1 { Button("Back") { step -= 1 } }
                 Spacer()
-                Button(action: onStart) {
-                    Text("Start")
+                Button(step == 3 ? (folders.contains(where: \.isIncluded) ? "Start Indexing" : "Open Dowse") : "Continue") {
+                    switch step {
+                    case 1: step = 2
+                    case 2: onStart()
+                    default: onFinish()
+                    }
                 }
                 .buttonStyle(DesignSystem.PrimaryButtonStyle())
                 .keyboardShortcut(.defaultAction)
             }
-            .padding(.bottom, 20)
         }
-        .padding(.horizontal, 32)
-        .padding(.top, 24)
+        .padding(28)
+        .frame(width: 520, height: 450)
+        .background(DesignSystem.canvas)
     }
 
-    // MARK: - Step 3: shortcut, conflict detection, try it now
+    private var foldersStep: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            heading("Choose folders to search", detail: "Files stay where they are. You can change these folders in Settings.")
+            ScrollView {
+                VStack(spacing: 7) {
+                    ForEach($folders) { $folder in
+                        Toggle(isOn: $folder.isIncluded) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "folder").foregroundStyle(.secondary).accessibilityHidden(true)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(folder.name).font(.callout.weight(.medium))
+                                    Text(folder.path).font(DesignSystem.monoFont).foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(folder.fileCountText).font(.caption).foregroundStyle(.secondary)
+                            }
+                        }
+                        .toggleStyle(.checkbox)
+                        .padding(10)
+                        .background(.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+            }
+            Button(action: onAddFolder) { Label("Add Folder…", systemImage: "plus") }
+            Spacer(minLength: 0)
+        }
+    }
+
+    private var intelligenceStep: some View {
+        VStack(alignment: .leading, spacing: 17) {
+            heading("Intelligence & privacy", detail: "Nothing leaves your Mac while you search, ask, or organize.")
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: "quote.bubble").foregroundStyle(DesignSystem.accentText)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Cited answers").font(.callout.weight(.semibold))
+                    Text(askRuntime).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Label("On device", systemImage: "checkmark.circle").foregroundStyle(.green)
+            }
+            Divider()
+            Toggle(isOn: $semanticSearchEnabled) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Rank matches by meaning").font(.callout.weight(.semibold))
+                    Text(semanticAvailable ? "Apple’s built-in NaturalLanguage model. No download needed." : "The system embedding is unavailable on this Mac. Keyword search still works.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(!semanticAvailable)
+            Label("Network access starts off. Check the request log in Settings → Network.", systemImage: "lock")
+                .font(.caption).foregroundStyle(.secondary)
+        }
+    }
 
     private var shortcutStep: some View {
-        VStack(spacing: 14) {
-            Spacer()
-            Text("Open Dowse anywhere")
-                .font(DesignSystem.firstRunTitleFont)
+        VStack(alignment: .leading, spacing: 17) {
+            heading("Open Dowse from anywhere", detail: "Use the shortcut to search, ask a question, or preview a file chore.")
             Text(hotkeyDisplay)
-                .font(.system(size: 22, design: .monospaced))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(DesignSystem.hairline, lineWidth: 1)
-                )
-                .accessibilityLabel(Text("Shortcut \(hotkeyDisplay)"))
+                .font(.system(size: 24, weight: .medium, design: .monospaced))
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .background(.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(DesignSystem.hairline))
+                .accessibilityLabel("Shortcut \(hotkeyDisplay)")
             if let hotkeyConflict {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(.orange)
-                        .accessibilityHidden(true)
-                    Text("\(hotkeyDisplay) is already used by \(hotkeyConflict).")
-                        .font(.system(size: 12))
-                    Button("Change it", action: onChangeHotkey)
-                        .font(.system(size: 12))
-                }
-                .accessibilityElement(children: .combine)
+                Label(hotkeyConflict, systemImage: "exclamationmark.triangle")
+                    .font(.callout).foregroundStyle(.orange)
             }
-            Text("Try it now: press \(hotkeyDisplay).")
-                .foregroundStyle(.secondary)
-                .font(.system(size: 13))
-            Spacer()
-            Button(action: onFinish) {
-                Text("Done")
-            }
-            .buttonStyle(DesignSystem.PrimaryButtonStyle())
-            .keyboardShortcut(.defaultAction)
-            .padding(.bottom, 28)
+            Button("Use the other shortcut", action: onChangeHotkey)
+            Label("Search is available during indexing. Recent files are processed first.", systemImage: "clock")
+                .font(.callout).foregroundStyle(.secondary)
         }
-        .padding(.horizontal, 40)
+    }
+
+    private func heading(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title).font(DesignSystem.firstRunTitleFont).accessibilityAddTraits(.isHeader)
+            Text(detail).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
     }
 }
