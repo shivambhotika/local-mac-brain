@@ -11,9 +11,26 @@ data class SearchHit(
     val fileID: String,
     val fileName: String,
     val path: String,
+    val ext: String,
     val snippet: String,
-    val pageNumber: Int?
-)
+    val pageNumber: Int?,
+    val category: String,
+    val isICloudOffloaded: Boolean
+) {
+    val categoryLabel: String?
+        get() = when (category) {
+            "id_proof" -> "ID Proof"
+            "tax_return" -> "Tax"
+            "bank_doc" -> "Bank"
+            "invoice_receipt" -> "Receipt"
+            "resume" -> "Resume"
+            "contract" -> "Contract"
+            "credentials" -> "Credentials"
+            "travel" -> "Travel"
+            "design_book" -> "Book"
+            else -> null
+        }
+}
 
 data class AskAnswer(
     val outcome: String,
@@ -47,9 +64,10 @@ class DowseApiClient(
         Pair(newToken, host)
     }
 
-    suspend fun search(query: String): Pair<List<SearchHit>, Int> = withContext(Dispatchers.IO) {
+    suspend fun search(query: String, kind: String = "all"): Pair<List<SearchHit>, Int> = withContext(Dispatchers.IO) {
         val q = URLEncoder.encode(query, "UTF-8")
-        val conn = URL("${baseUrl()}/api/search?q=$q&limit=25").openConnection() as HttpURLConnection
+        val k = URLEncoder.encode(kind, "UTF-8")
+        val conn = URL("${baseUrl()}/api/search?q=$q&kind=$k&limit=25").openConnection() as HttpURLConnection
         conn.setRequestProperty("Authorization", "Bearer ${token.orEmpty()}")
         val json = JSONObject(conn.inputStream.bufferedReader().readText())
         val latency = json.optDouble("latencyMs", 0.0).toInt()
@@ -63,8 +81,11 @@ class DowseApiClient(
                         fileID = obj.optString("fileID"),
                         fileName = obj.optString("fileName"),
                         path = obj.optString("path"),
+                        ext = obj.optString("ext"),
                         snippet = obj.optString("snippet"),
-                        pageNumber = if (obj.isNull("pageNumber")) null else obj.optInt("pageNumber")
+                        pageNumber = if (obj.isNull("pageNumber")) null else obj.optInt("pageNumber"),
+                        category = obj.optString("category", "other"),
+                        isICloudOffloaded = obj.optBoolean("isICloudOffloaded", false)
                     )
                 )
             }
@@ -106,6 +127,8 @@ class DowseApiClient(
         }
     }
 
-    fun fileDownloadUrl(fileID: String): String =
-        "${baseUrl()}/api/file?id=${URLEncoder.encode(fileID, "UTF-8")}&token=${URLEncoder.encode(token.orEmpty(), "UTF-8")}"
+    fun fileDownloadUrl(fileID: String, query: String = ""): String {
+        val qParam = if (query.isNotBlank()) "&q=${URLEncoder.encode(query, "UTF-8")}" else ""
+        return "${baseUrl()}/api/file?id=${URLEncoder.encode(fileID, "UTF-8")}&token=${URLEncoder.encode(token.orEmpty(), "UTF-8")}$qParam"
+    }
 }

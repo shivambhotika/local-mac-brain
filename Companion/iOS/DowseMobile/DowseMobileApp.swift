@@ -121,6 +121,7 @@ struct SearchTabView: View {
     @State private var recents: [RecentFile] = []
     @State private var previewURL: URL?
     @State private var statusText = "Ready"
+    @State private var alertMessage: String?
     @State private var searchTask: Task<Void, Never>?
 
     private let kinds: [(id: String, label: String)] = [
@@ -195,7 +196,9 @@ struct SearchTabView: View {
                                         byteSize: hit.byteSize,
                                         path: hit.path,
                                         snippet: hit.snippet,
-                                        pageNumber: hit.pageNumber
+                                        pageNumber: hit.pageNumber,
+                                        categoryLabel: hit.categoryLabel,
+                                        isICloudOffloaded: hit.isICloudOffloaded ?? false
                                     )
                                 }
                             }
@@ -207,11 +210,25 @@ struct SearchTabView: View {
             .onChange(of: query) { _, _ in scheduleSearch() }
             .task { await loadRecent() }
             .quickLookPreview($previewURL)
+            .alert("Dowse", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
+                Button("OK", role: .cancel) { alertMessage = nil }
+            } message: {
+                Text(alertMessage ?? "")
+            }
             .navigationTitle("Dowse")
         }
     }
 
-    private func fileRow(name: String, ext: String, byteSize: Int64?, path: String, snippet: String?, pageNumber: Int?) -> some View {
+    private func fileRow(
+        name: String,
+        ext: String,
+        byteSize: Int64?,
+        path: String,
+        snippet: String?,
+        pageNumber: Int?,
+        categoryLabel: String? = nil,
+        isICloudOffloaded: Bool = false
+    ) -> some View {
         let lower = ext.lowercased()
         let tint: Color = lower == "pdf" ? .red : (["png","jpg","jpeg","heic"].contains(lower) ? .indigo : (["swift","py","js","ts","cpp","kt"].contains(lower) ? .green : .blue))
         let badge = lower.isEmpty ? "FILE" : String(lower.prefix(4)).uppercased()
@@ -226,11 +243,29 @@ struct SearchTabView: View {
                 .background(tint.opacity(0.16))
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             VStack(alignment: .leading, spacing: 3) {
-                HStack {
+                HStack(spacing: 6) {
                     Text(name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
                     Spacer()
                     if let p = pageNumber {
                         Text("p. \(p)").font(.caption.monospaced()).foregroundStyle(oreGold)
+                    }
+                }
+                if categoryLabel != nil || isICloudOffloaded {
+                    HStack(spacing: 6) {
+                        if let categoryLabel {
+                            Text(categoryLabel)
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(oreGold.opacity(0.18))
+                                .foregroundStyle(oreGold)
+                                .clipShape(Capsule())
+                        }
+                        if isICloudOffloaded {
+                            Label("iCloud", systemImage: "icloud.and.arrow.down")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 if let snippet, !snippet.isEmpty {
@@ -270,9 +305,19 @@ struct SearchTabView: View {
     }
 
     private func openFile(id: String, name: String) {
+        let currentQuery = query
+        if !currentQuery.trimmingCharacters(in: .whitespaces).isEmpty {
+            client.recordEvent(query: currentQuery, fileID: id, action: "preview")
+        }
+        statusText = "Fetching…"
         Task {
-            if let local = try? await client.downloadFile(fileID: id, fileName: name) {
+            do {
+                let local = try await client.downloadFile(fileID: id, fileName: name, query: currentQuery)
                 previewURL = local
+                statusText = "Ready"
+            } catch {
+                alertMessage = error.localizedDescription
+                statusText = "Ready"
             }
         }
     }

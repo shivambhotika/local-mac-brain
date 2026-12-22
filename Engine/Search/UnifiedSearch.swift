@@ -247,11 +247,11 @@ public struct UnifiedSearch: Sendable {
         }
 
         // Phase B: Calibrated semantic cosine scoring over contextual headers
-        // (skipped when an exact filename match already dominates cleanly).
+        // (skipped when a strong lexical/concept match already dominates cleanly).
         let topBase = rawCandidates.map(\.baseScore).max() ?? 0
         let semanticScores: [String: Double]
-        if topBase < 210 && !rawCandidates.isEmpty {
-            let semanticInput = rawCandidates.prefix(24).map { c in
+        if topBase < 150 && !rawCandidates.isEmpty {
+            let semanticInput = rawCandidates.prefix(16).map { c in
                 let header = SemanticConcepts.contextualHeader(
                     fileName: c.fileName,
                     path: c.path,
@@ -432,11 +432,18 @@ public struct UnifiedSearch: Sendable {
     }
 
     private func fetchFileMeta(ids: [String]) async -> [String: (byteSize: Int64, modifiedAt: Double)] {
-        guard !ids.isEmpty else { return [:] }
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [:] }
         return (try? await database.queue.read { db in
             var map: [String: (Int64, Double)] = [:]
-            for id in ids {
-                if let row = try Row.fetchOne(db, sql: "SELECT byte_size, modified_at FROM files WHERE id = ?", arguments: [id]) {
+            let placeholders = unique.map { _ in "?" }.joined(separator: ",")
+            let rows = try Row.fetchAll(
+                db,
+                sql: "SELECT id, byte_size, modified_at FROM files WHERE id IN (\(placeholders))",
+                arguments: StatementArguments(unique)
+            )
+            for row in rows {
+                if let id = row["id"] as String? {
                     map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
                 }
             }
@@ -454,25 +461,24 @@ public struct UnifiedSearch: Sendable {
     }
 
     private func fetchFullFileRows(ids: [String]) async -> [FullFileRow] {
-        guard !ids.isEmpty else { return [] }
+        let unique = Array(Set(ids))
+        guard !unique.isEmpty else { return [] }
         return (try? await database.queue.read { db in
-            var rows: [FullFileRow] = []
-            for id in ids {
-                if let row = try Row.fetchOne(db, sql: """
-                    SELECT id, file_name, current_path, COALESCE(file_extension, '') AS ext, byte_size, modified_at
-                    FROM files WHERE id = ? AND is_deleted = 0
-                    """, arguments: [id]) {
-                    rows.append(FullFileRow(
-                        id: row["id"],
-                        fileName: row["file_name"],
-                        path: row["current_path"],
-                        ext: (row["ext"] as String).lowercased(),
-                        byteSize: (row["byte_size"] as Int64?) ?? 0,
-                        modifiedAt: (row["modified_at"] as Double?) ?? 0
-                    ))
-                }
+            let placeholders = unique.map { _ in "?" }.joined(separator: ",")
+            let fetched = try Row.fetchAll(db, sql: """
+                SELECT id, file_name, current_path, COALESCE(file_extension, '') AS ext, byte_size, modified_at
+                FROM files WHERE is_deleted = 0 AND id IN (\(placeholders))
+                """, arguments: StatementArguments(unique))
+            return fetched.map { row in
+                FullFileRow(
+                    id: row["id"],
+                    fileName: row["file_name"],
+                    path: row["current_path"],
+                    ext: (row["ext"] as String).lowercased(),
+                    byteSize: (row["byte_size"] as Int64?) ?? 0,
+                    modifiedAt: (row["modified_at"] as Double?) ?? 0
+                )
             }
-            return rows
         }) ?? []
     }
 }

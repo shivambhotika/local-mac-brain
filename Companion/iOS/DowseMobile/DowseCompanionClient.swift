@@ -13,6 +13,37 @@ struct SearchHit: Codable, Identifiable {
     let pageNumber: Int?
     let lineStart: Int?
     let mediaTimestampMs: Int?
+    let matchKind: String?
+    let isICloudOffloaded: Bool?
+    let category: String?
+    let matchedConcepts: [String]?
+
+    var categoryLabel: String? {
+        switch category {
+        case "id_proof": return "ID Proof"
+        case "tax_return": return "Tax"
+        case "bank_doc": return "Bank"
+        case "invoice_receipt": return "Receipt"
+        case "resume": return "Resume"
+        case "contract": return "Contract"
+        case "credentials": return "Credentials"
+        case "travel": return "Travel"
+        case "design_book": return "Book"
+        default: return nil
+        }
+    }
+}
+
+enum CompanionFileError: LocalizedError {
+    case downloadingFromICloud(String)
+    case unavailable
+
+    var errorDescription: String? {
+        switch self {
+        case .downloadingFromICloud(let msg): return msg
+        case .unavailable: return "This file is unavailable on your Mac right now."
+        }
+    }
 }
 
 struct RecentFile: Codable, Identifiable {
@@ -159,18 +190,47 @@ final class DowseCompanionClient: ObservableObject {
         return decoded
     }
 
-    func fileDownloadURL(fileID: String) -> URL? {
+    func fileDownloadURL(fileID: String, query: String? = nil) -> URL? {
         var comps = URLComponents(string: "\(normalizedBaseURL())/api/file")
-        comps?.queryItems = [
+        var items = [
             URLQueryItem(name: "id", value: fileID),
             URLQueryItem(name: "token", value: token ?? "")
         ]
+        if let query, !query.isEmpty {
+            items.append(URLQueryItem(name: "q", value: query))
+        }
+        comps?.queryItems = items
         return comps?.url
     }
 
-    func downloadFile(fileID: String, fileName: String) async throws -> URL {
-        guard let url = fileDownloadURL(fileID: fileID) else { throw URLError(.badURL) }
-        let (tempURL, _) = try await URLSession.shared.download(from: url)
+    func recordEvent(query: String, fileID: String, action: String = "open") {
+        guard let url = URL(string: "\(normalizedBaseURL())/api/event") else { return }
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
+        request.httpBody = try? JSONSerialization.data(withJSONObject: [
+            "query": query,
+            "fileID": fileID,
+            "action": action
+        ])
+        Task.detached { _ = try? await URLSession.shared.data(for: request) }
+    }
+
+    func downloadFile(fileID: String, fileName: String, query: String? = nil) async throws -> URL {
+        guard let url = fileDownloadURL(fileID: fileID, query: query) else { throw URLError(.badURL) }
+        let (tempURL, response) = try await URLSession.shared.download(from: url)
+        if let http = response as? HTTPURLResponse {
+            if http.statusCode == 202 {
+                let data = try? Data(contentsOf: tempURL)
+                let obj = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let msg = (obj?["message"] as? String) ?? "Downloading from iCloud Drive on your Mac — try again in a few seconds."
+                throw CompanionFileError.downloadingFromICloud(msg)
+            }
+            if http.statusCode >= 400 {
+                throw CompanionFileError.unavailable
+            }
+        }
         let target = FileManager.default.temporaryDirectory.appendingPathComponent(fileName)
         try? FileManager.default.removeItem(at: target)
         try FileManager.default.moveItem(at: tempURL, to: target)

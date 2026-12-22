@@ -134,54 +134,77 @@ fun DowseCompanionRoot(client: DowseApiClient, onSave: (String, String?) -> Unit
 @Composable
 fun SearchScreen(client: DowseApiClient) {
     var query by remember { mutableStateOf("") }
+    var kind by remember { mutableStateOf("all") }
     var hits by remember { mutableStateOf<List<SearchHit>>(emptyList()) }
     var status by remember { mutableStateOf("Ready · Tailscale / Wi-Fi") }
-    val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val kinds = listOf("all" to "All", "pdf" to "PDFs", "doc" to "Docs", "img" to "Images", "code" to "Code")
+
+    // Live debounced search as you type (no Go button needed).
+    LaunchedEffect(query, kind) {
+        val q = query.trim()
+        if (q.isEmpty()) {
+            hits = emptyList()
+            status = "Ready · Tailscale / Wi-Fi"
+            return@LaunchedEffect
+        }
+        kotlinx.coroutines.delay(160)
+        try {
+            val (results, ms) = client.search(q, kind)
+            hits = results
+            status = "${results.size} matches · ${ms} ms"
+        } catch (_: Exception) {
+            status = "Mac unreachable (check Tailscale)"
+        }
+    }
 
     Column(modifier = Modifier.fillMaxSize().padding(16.dp)) {
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = query,
-                onValueChange = { query = it },
-                placeholder = { Text("Search your Mac's files…") },
-                modifier = Modifier.weight(1f)
-            )
-            Button(
-                onClick = {
-                    scope.launch {
-                        try {
-                            val (results, ms) = client.search(query)
-                            hits = results
-                            status = "${results.size} matches · ${ms} ms"
-                        } catch (e: Exception) {
-                            status = "Mac unreachable (check Tailscale)"
-                        }
-                    }
-                },
-                modifier = Modifier.height(56.dp)
-            ) { Text("Go") }
-        }
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            placeholder = { Text("Search your Mac's files…") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
         Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            kinds.forEach { (id, label) ->
+                FilterChip(
+                    selected = kind == id,
+                    onClick = { kind = id },
+                    label = { Text(label) }
+                )
+            }
+        }
+        Spacer(Modifier.height(6.dp))
         Text(status, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9A9AA2))
         Spacer(Modifier.height(8.dp))
         LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(hits) { hit ->
+            items(hits, key = { it.fileID }) { hit ->
                 Card(
                     modifier = Modifier.fillMaxWidth(),
                     colors = CardDefaults.cardColors(containerColor = DarkSurface)
                 ) {
                     Column(modifier = Modifier.padding(12.dp)) {
                         Text(hit.fileName, fontWeight = FontWeight.SemiBold)
+                        val metaBadges = listOfNotNull(
+                            hit.categoryLabel,
+                            if (hit.isICloudOffloaded) "iCloud" else null,
+                            hit.ext.uppercase().takeIf { it.isNotBlank() }
+                        ).joinToString(" · ")
+                        if (metaBadges.isNotBlank()) {
+                            Spacer(Modifier.height(2.dp))
+                            Text(metaBadges, color = OreGold, style = MaterialTheme.typography.labelSmall)
+                        }
                         if (hit.snippet.isNotBlank()) {
                             Spacer(Modifier.height(4.dp))
                             Text(hit.snippet, style = MaterialTheme.typography.bodySmall, color = Color(0xFF9A9AA2), maxLines = 2)
                         }
                         Spacer(Modifier.height(6.dp))
                         TextButton(onClick = {
-                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(client.fileDownloadUrl(hit.fileID)))
+                            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(client.fileDownloadUrl(hit.fileID, query)))
                             context.startActivity(intent)
-                        }) { Text("Open / Download") }
+                        }) { Text(if (hit.isICloudOffloaded) "Fetch from iCloud" else "Open / Download") }
                     }
                 }
             }
