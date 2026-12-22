@@ -80,9 +80,12 @@ public final class IndexingCoordinator: @unchecked Sendable {
                 if (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true {
                     continue
                 }
-                // Never trigger surprise iCloud Drive downloads for dataless placeholders.
+                // iCloud Drive dataless placeholders: register filename/path metadata
+                // immediately so they stay searchable, without triggering any byte download.
                 if let status = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]).ubiquitousItemDownloadingStatus,
                    status == .notDownloaded {
+                    _ = try? identityStore.registerFile(at: url)
+                    enqueued += 1
                     continue
                 }
                 let modified = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate?.timeIntervalSince1970) ?? now

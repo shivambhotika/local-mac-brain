@@ -113,7 +113,12 @@ public struct AskEngine: Sendable {
         // This works independent of embedding quality, which matters while embeddings
         // are fixture-grade.
         let coverage = Self.termCoverage(question: question, chunks: Array(chunks.prefix(3)))
-        if coverage < 0.34 {
+        let terms = Self.significantTerms(in: question)
+        // Strict honesty gate: for short queries (1–3 terms like "aadhar card"), EVERY
+        // significant term must appear somewhere in the top chunks or filenames — otherwise
+        // abstain immediately instead of hallucinating on a single common word like "card".
+        let requiredCoverage: Double = terms.count <= 3 ? 0.99 : 0.60
+        if coverage < requiredCoverage {
             return AskResponse(outcome: .abstained(closestFiles: chunks.prefix(3).map(\.fileName)))
         }
 
@@ -155,19 +160,21 @@ public struct AskEngine: Sendable {
         return AskResponse(outcome: .answered(AskResponse.Answer(sentences: kept, sources: sources)))
     }
 
-    /// Fraction of the question's significant terms appearing in the chunks. Terms are
-    /// alphanumeric words of 4+ letters minus a small stoplist — robust against the
-    /// question's phrasing rather than its exact tokens.
-    static func termCoverage(question: String, chunks: [RetrievedChunk]) -> Double {
-        let stopwords: Set<String> = ["what", "when", "where", "which", "does", "did", "were", "was", "are", "the", "and", "for", "with", "that", "this", "from", "have", "has", "about", "tell", "show", "find", "much", "many", "into", "there", "their"]
-        let terms = question.lowercased()
+    static func significantTerms(in text: String) -> [String] {
+        let stopwords: Set<String> = ["what", "when", "where", "which", "does", "did", "were", "was", "are", "the", "and", "for", "with", "that", "this", "from", "have", "has", "about", "tell", "show", "find", "much", "many", "into", "there", "their", "give", "file", "files"]
+        return text.lowercased()
             .split(whereSeparator: { !$0.isLetter && !$0.isNumber })
             .map(String.init)
-            .filter { $0.count >= 4 && !stopwords.contains($0) }
+            .filter { $0.count >= 2 && !stopwords.contains($0) }
+    }
+
+    /// Fraction of the question's significant terms appearing in the chunks or filenames.
+    static func termCoverage(question: String, chunks: [RetrievedChunk]) -> Double {
+        let terms = Set(significantTerms(in: question))
         guard !terms.isEmpty else {
             return 1
         }
-        let haystack = chunks.map(\.text).joined(separator: " ").lowercased()
+        let haystack = chunks.map { ($0.fileName + " " + $0.text).lowercased() }.joined(separator: " ")
         let hits = terms.filter { haystack.contains($0) }.count
         return Double(hits) / Double(terms.count)
     }

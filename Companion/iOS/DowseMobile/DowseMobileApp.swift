@@ -116,10 +116,16 @@ struct MainTabView: View {
 struct SearchTabView: View {
     @ObservedObject var client: DowseCompanionClient
     @State private var query = ""
+    @State private var kind = "all"
     @State private var results: [SearchHit] = []
     @State private var recents: [RecentFile] = []
     @State private var previewURL: URL?
     @State private var statusText = "Ready"
+    @State private var searchTask: Task<Void, Never>?
+
+    private let kinds: [(id: String, label: String)] = [
+        ("all", "All"), ("pdf", "PDFs"), ("doc", "Docs"), ("img", "Images"), ("code", "Code")
+    ]
 
     var body: some View {
         NavigationStack {
@@ -134,38 +140,63 @@ struct SearchTabView: View {
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     }
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(kinds, id: \.id) { item in
+                                let active = kind == item.id
+                                Button {
+                                    kind = item.id
+                                    scheduleSearch()
+                                } label: {
+                                    Text(item.label)
+                                        .font(.caption.weight(active ? .semibold : .medium))
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 6)
+                                        .background(active ? oreGold.opacity(0.2) : Color(.tertiarySystemFill))
+                                        .foregroundStyle(active ? oreGold : .secondary)
+                                        .clipShape(Capsule())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
                 }
-                if query.isEmpty {
-                    Section("Recent on your Mac") {
+                if query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Section("On-the-Go & Recent") {
                         ForEach(recents) { file in
                             Button {
                                 openFile(id: file.fileID, name: file.fileName)
                             } label: {
-                                VStack(alignment: .leading, spacing: 3) {
-                                    Text(file.fileName).font(.body.weight(.medium)).foregroundStyle(.primary)
-                                    Text(file.path).font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1)
-                                }
+                                fileRow(
+                                    name: file.fileName,
+                                    ext: file.ext,
+                                    byteSize: file.byteSize,
+                                    path: file.path,
+                                    snippet: nil,
+                                    pageNumber: nil
+                                )
                             }
                         }
                     }
                 } else {
                     Section("Matches") {
-                        ForEach(results) { hit in
-                            Button {
-                                openFile(id: hit.fileID, name: hit.fileName)
-                            } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(hit.fileName).font(.body.weight(.medium)).foregroundStyle(.primary)
-                                        Spacer()
-                                        if let p = hit.pageNumber {
-                                            Text("p. \(p)").font(.caption.monospaced()).foregroundStyle(oreGold)
-                                        }
-                                    }
-                                    if let snippet = hit.snippet {
-                                        Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                                    }
-                                    Text(hit.path).font(.caption2.monospaced()).foregroundStyle(.tertiary).lineLimit(1)
+                        if results.isEmpty {
+                            Text("No matches for “\(query)”.")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(results) { hit in
+                                Button {
+                                    openFile(id: hit.fileID, name: hit.fileName)
+                                } label: {
+                                    fileRow(
+                                        name: hit.fileName,
+                                        ext: hit.ext ?? (hit.fileName as NSString).pathExtension,
+                                        byteSize: hit.byteSize,
+                                        path: hit.path,
+                                        snippet: hit.snippet,
+                                        pageNumber: hit.pageNumber
+                                    )
                                 }
                             }
                         }
@@ -173,26 +204,68 @@ struct SearchTabView: View {
                 }
             }
             .searchable(text: $query, prompt: "Search your Mac's files…")
-            .onSubmit(of: .search) { runSearch() }
-            .onChange(of: query) { _, newValue in
-                if newValue.isEmpty { results = []; statusText = "Recent" }
-            }
-            .task {
-                if let list = try? await client.recent() {
-                    recents = list
-                }
-            }
+            .onChange(of: query) { _, _ in scheduleSearch() }
+            .task { await loadRecent() }
             .quickLookPreview($previewURL)
             .navigationTitle("Dowse")
         }
     }
 
-    private func runSearch() {
-        Task {
-            if let res = try? await client.search(query: query) {
+    private func fileRow(name: String, ext: String, byteSize: Int64?, path: String, snippet: String?, pageNumber: Int?) -> some View {
+        let lower = ext.lowercased()
+        let tint: Color = lower == "pdf" ? .red : (["png","jpg","jpeg","heic"].contains(lower) ? .indigo : (["swift","py","js","ts","cpp","kt"].contains(lower) ? .green : .blue))
+        let badge = lower.isEmpty ? "FILE" : String(lower.prefix(4)).uppercased()
+        let shortDir = (path as NSString).deletingLastPathComponent
+            .replacingOccurrences(of: "/Users/", with: "~/")
+        let sizeStr = byteSize.map { ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }
+        return HStack(alignment: .top, spacing: 10) {
+            Text(badge)
+                .font(.system(size: 9, weight: .bold, design: .rounded))
+                .foregroundStyle(tint)
+                .frame(width: 38, height: 38)
+                .background(tint.opacity(0.16))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+            VStack(alignment: .leading, spacing: 3) {
+                HStack {
+                    Text(name).font(.body.weight(.medium)).foregroundStyle(.primary).lineLimit(2)
+                    Spacer()
+                    if let p = pageNumber {
+                        Text("p. \(p)").font(.caption.monospaced()).foregroundStyle(oreGold)
+                    }
+                }
+                if let snippet, !snippet.isEmpty {
+                    Text(snippet).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                }
+                Text([sizeStr, shortDir].compactMap { $0 }.joined(separator: " · "))
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func scheduleSearch() {
+        searchTask?.cancel()
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        if q.isEmpty {
+            results = []
+            searchTask = Task { await loadRecent() }
+            return
+        }
+        searchTask = Task {
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled else { return }
+            if let res = try? await client.search(query: q, kind: kind) {
                 results = res.results
                 statusText = "\(res.results.count) · \(Int(res.latencyMs)) ms"
             }
+        }
+    }
+
+    private func loadRecent() async {
+        if let list = try? await client.recent(kind: kind) {
+            recents = list
+            statusText = "\(list.count) recent"
         }
     }
 

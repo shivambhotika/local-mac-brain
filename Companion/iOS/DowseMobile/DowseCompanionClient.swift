@@ -6,6 +6,9 @@ struct SearchHit: Codable, Identifiable {
     let chunkID: String
     let fileName: String
     let path: String
+    let ext: String?
+    let byteSize: Int64?
+    let modifiedAt: Double?
     let snippet: String?
     let pageNumber: Int?
     let lineStart: Int?
@@ -79,7 +82,7 @@ final class DowseCompanionClient: ObservableObject {
     var isPaired: Bool { !(token ?? "").isEmpty }
 
     init() {
-        self.serverURL = UserDefaults.standard.string(forKey: "dowse.serverURL") ?? "http://100.x.y.z:7842"
+        self.serverURL = UserDefaults.standard.string(forKey: "dowse.serverURL") ?? "http://192.168.1.4:7842"
         self.token = UserDefaults.standard.string(forKey: "dowse.token")
         self.macHostName = UserDefaults.standard.string(forKey: "dowse.macHost") ?? "Mac"
     }
@@ -115,9 +118,13 @@ final class DowseCompanionClient: ObservableObject {
         self.isConnected = false
     }
 
-    func search(query: String) async throws -> SearchResponse {
+    func search(query: String, kind: String = "all") async throws -> SearchResponse {
         var comps = URLComponents(string: "\(normalizedBaseURL())/api/search")!
-        comps.queryItems = [URLQueryItem(name: "q", value: query), URLQueryItem(name: "limit", value: "25")]
+        comps.queryItems = [
+            URLQueryItem(name: "q", value: query),
+            URLQueryItem(name: "kind", value: kind),
+            URLQueryItem(name: "limit", value: "30")
+        ]
         var request = URLRequest(url: comps.url!)
         request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
         let (data, _) = try await URLSession.shared.data(for: request)
@@ -127,9 +134,10 @@ final class DowseCompanionClient: ObservableObject {
         return decoded
     }
 
-    func recent() async throws -> [RecentFile] {
-        guard let url = URL(string: "\(normalizedBaseURL())/api/recent?limit=30") else { return [] }
-        var request = URLRequest(url: url)
+    func recent(kind: String = "all") async throws -> [RecentFile] {
+        var comps = URLComponents(string: "\(normalizedBaseURL())/api/recent")!
+        comps.queryItems = [URLQueryItem(name: "kind", value: kind), URLQueryItem(name: "limit", value: "30")]
+        var request = URLRequest(url: comps.url!)
         request.setValue("Bearer \(token ?? "")", forHTTPHeaderField: "Authorization")
         let (data, _) = try await URLSession.shared.data(for: request)
         let decoded = try JSONDecoder().decode(RecentResponse.self, from: data)

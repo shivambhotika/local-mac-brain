@@ -387,10 +387,23 @@ final class CompanionServer: @unchecked Sendable {
             }
             let start = Date()
             let response = try? await askEngine.ask(question: question) { q in
-                let hits = (try? await self.hybrid.search(query: q, limit: 8, includeVectorLeg: false).results) ?? []
-                return hits.map {
-                    RetrievedChunk(chunkID: $0.chunkID, fileID: $0.fileID, fileName: $0.fileName, path: $0.path, text: $0.snippet, pageNumber: $0.pageNumber, mediaTimestampMs: $0.mediaTimestampMs, lineStart: $0.lineStart, lineEnd: $0.lineEnd)
+                var chunks: [RetrievedChunk] = []
+                var seen = Set<String>()
+                // 1. Filename matches first (catches iCloud dataless & PDF titles immediately).
+                let nameHits = (try? self.searchEngine.search(query: q, limit: 4)) ?? []
+                for hit in nameHits where seen.insert(hit.id).inserted {
+                    chunks.append(RetrievedChunk(chunkID: hit.id, fileID: hit.id, fileName: hit.fileName, path: hit.path, text: "Matched filename: \(hit.fileName)"))
                 }
+                // 2. Lexical chunk content hits (no dist-site / dist noise unless explicitly requested).
+                let hits = (try? await self.hybrid.search(query: q, limit: 12, includeVectorLeg: false).results) ?? []
+                for hit in hits where seen.insert(hit.chunkID).inserted {
+                    let lowerPath = hit.path.lowercased()
+                    if lowerPath.contains("/dist-site/") || lowerPath.contains("/dist/") || lowerPath.contains("/public/llms") {
+                        continue
+                    }
+                    chunks.append(RetrievedChunk(chunkID: hit.chunkID, fileID: hit.fileID, fileName: hit.fileName, path: hit.path, text: hit.snippet, pageNumber: hit.pageNumber, mediaTimestampMs: hit.mediaTimestampMs, lineStart: hit.lineStart, lineEnd: hit.lineEnd))
+                }
+                return Array(chunks.prefix(8))
             }
             let latencyMs = Date().timeIntervalSince(start) * 1000
             guard let response else {
