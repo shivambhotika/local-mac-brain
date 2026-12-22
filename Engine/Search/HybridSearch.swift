@@ -20,6 +20,34 @@ public struct HybridSearch: Sendable {
         /// Which retrieval legs contributed — diagnostics for the eval harness.
         public var lexicalRank: Int?
         public var vectorRank: Int?
+
+        public init(
+            chunkID: String,
+            fileID: String,
+            fileName: String,
+            path: String,
+            snippet: String,
+            pageNumber: Int? = nil,
+            mediaTimestampMs: Int? = nil,
+            lineStart: Int? = nil,
+            lineEnd: Int? = nil,
+            rrfScore: Double,
+            lexicalRank: Int? = nil,
+            vectorRank: Int? = nil
+        ) {
+            self.chunkID = chunkID
+            self.fileID = fileID
+            self.fileName = fileName
+            self.path = path
+            self.snippet = snippet
+            self.pageNumber = pageNumber
+            self.mediaTimestampMs = mediaTimestampMs
+            self.lineStart = lineStart
+            self.lineEnd = lineEnd
+            self.rrfScore = rrfScore
+            self.lexicalRank = lexicalRank
+            self.vectorRank = vectorRank
+        }
     }
 
     private let database: BrainDatabase

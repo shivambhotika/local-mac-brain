@@ -11,6 +11,22 @@ public struct FileSearchResult: Sendable, Identifiable, Equatable {
     /// Ranges of the query terms inside `fileName`, for accent-highlighting the match.
     public let matchRanges: [Range<String.Index>]
 
+    public init(
+        id: String,
+        fileName: String,
+        path: String,
+        fileExtension: String?,
+        byteSize: Int64,
+        matchRanges: [Range<String.Index>] = []
+    ) {
+        self.id = id
+        self.fileName = fileName
+        self.path = path
+        self.fileExtension = fileExtension
+        self.byteSize = byteSize
+        self.matchRanges = matchRanges
+    }
+
     public var directory: String {
         (path as NSString).deletingLastPathComponent
     }
@@ -46,7 +62,7 @@ public struct SearchEngine: Sendable {
                     .joined(separator: " OR ")
                 return group.count > 1 ? "(\(orGroup))" : orGroup
             }
-            .joined(separator: " ")
+            .joined(separator: " AND ")
         var filters = ["files.is_deleted = 0"]
         var arguments: StatementArguments = []
         if !terms.isEmpty {
@@ -81,25 +97,26 @@ public struct SearchEngine: Sendable {
             var results: [FileSearchResult] = []
             let highlightTerms = expandedGroups.flatMap { $0 }
 
-            let rows = try Row.fetchAll(db, sql: """
+            if let rows = try? Row.fetchAll(db, sql: """
                 SELECT files.id, files.file_name, files.current_path, files.file_extension, files.byte_size
                 FROM files \(join)
                 WHERE \(filters.joined(separator: " AND "))
                 ORDER BY \(ordering)
                 LIMIT ?
-                """, arguments: arguments)
-            for row in rows {
-                let id: String = row["id"]
-                if seen.insert(id).inserted {
-                    let name: String = row["file_name"]
-                    results.append(FileSearchResult(
-                        id: id,
-                        fileName: name,
-                        path: row["current_path"],
-                        fileExtension: row["file_extension"],
-                        byteSize: row["byte_size"],
-                        matchRanges: Self.matchRanges(in: name, terms: highlightTerms)
-                    ))
+                """, arguments: arguments) {
+                for row in rows {
+                    let id: String = row["id"]
+                    if seen.insert(id).inserted {
+                        let name: String = row["file_name"]
+                        results.append(FileSearchResult(
+                            id: id,
+                            fileName: name,
+                            path: row["current_path"],
+                            fileExtension: row["file_extension"],
+                            byteSize: row["byte_size"],
+                            matchRanges: Self.matchRanges(in: name, terms: highlightTerms)
+                        ))
+                    }
                 }
             }
 

@@ -52,6 +52,7 @@ public final class DowseAppState: ObservableObject {
     public let storageMaintenance: StorageMaintenance
     let searchEngine: SearchEngine
     let hybridSearch: HybridSearch
+    let unifiedSearch: UnifiedSearch
     let askEngine: AskEngine
     let chorePlanner: any ChorePlanning
     let choreExecutor: ChoreExecutor
@@ -94,6 +95,7 @@ public final class DowseAppState: ObservableObject {
         let embeddings = AppleNaturalLanguageEmbeddingProvider()
         self.embeddings = embeddings
         self.hybridSearch = HybridSearch(database: database, embeddings: embeddings)
+        self.unifiedSearch = UnifiedSearch(database: database, embeddings: embeddings)
         self.askEngine = AskEngine(answerer: NativeAnswerGenerator())
         self.chorePlanner = NativeChorePlanner()
         self.choreExecutor = ChoreExecutor(ledger: ledger)
@@ -260,14 +262,49 @@ public final class DowseAppState: ObservableObject {
 
         choreCandidates = []
         hybridResults = []
-        results = (try? searchEngine.search(parsed: parsed, limit: 24)) ?? []
+        let queryTokens = UnifiedSearch.tokenize(parsed.freeText)
+        let rawQueryLower = parsed.freeText.lowercased()
+        let syncHits = (try? searchEngine.search(parsed: parsed, limit: 36)) ?? []
+        results = syncHits.sorted { a, b in
+            let extA = (a.fileName as NSString).pathExtension.lowercased()
+            let extB = (b.fileName as NSString).pathExtension.lowercased()
+            let sa = UnifiedSearch.score(fileName: a.fileName, path: a.path, ext: extA, matchKind: "name", queryTokens: queryTokens, rawQueryLower: rawQueryLower)
+            let sb = UnifiedSearch.score(fileName: b.fileName, path: b.path, ext: extB, matchKind: "name", queryTokens: queryTokens, rawQueryLower: rawQueryLower)
+            if sa != sb { return sa > sb }
+            return a.fileName.count < b.fileName.count
+        }
 
         let currentQuery = query
-        let useVectorSearch = semanticEnabled
+        let kindFilter = parsed.kindFilter ?? "all"
+        let unified = unifiedSearch
         searchTask = Task {
-            if let hybrid = try? await hybridSearch.search(parsed: parsed, limit: 16, includeVectorLeg: useVectorSearch).results,
+            if let outcome = try? await unified.search(query: parsed.freeText.isEmpty ? currentQuery : parsed.freeText, kindFilter: kindFilter, limit: 24),
                !Task.isCancelled, currentQuery == query {
-                self.hybridResults = hybrid
+                self.results = outcome.hits.map { hit in
+                    FileSearchResult(
+                        id: hit.fileID,
+                        fileName: hit.fileName,
+                        path: hit.path,
+                        fileExtension: hit.ext.isEmpty ? nil : hit.ext,
+                        byteSize: hit.byteSize,
+                        matchRanges: []
+                    )
+                }
+                self.hybridResults = outcome.hits.compactMap { hit in
+                    guard hit.matchKind == "content" || !hit.snippet.isEmpty else { return nil }
+                    return HybridSearch.Result(
+                        chunkID: hit.chunkID,
+                        fileID: hit.fileID,
+                        fileName: hit.fileName,
+                        path: hit.path,
+                        snippet: hit.snippet,
+                        pageNumber: hit.pageNumber,
+                        mediaTimestampMs: hit.mediaTimestampMs,
+                        lineStart: hit.lineStart,
+                        lineEnd: nil,
+                        rrfScore: Double(hit.score)
+                    )
+                }
             }
         }
     }
@@ -278,24 +315,25 @@ public final class DowseAppState: ObservableObject {
         inferenceRuntime.touch()
         askIsLoading = true
         askResponse = nil
-        let hybrid = hybridSearch
+        let unified = unifiedSearch
         let engine = askEngine
-        let useVectorSearch = semanticEnabled
         askTask?.cancel()
         askTask = Task {
             let response = try? await engine.ask(question: question) { q in
-                let hits = (try? await hybrid.search(query: q, limit: 8, includeVectorLeg: useVectorSearch).results) ?? []
-                return hits.map { hit in
+                let hits = (try? await unified.search(query: q, limit: 12).hits) ?? []
+                return Array(hits.filter { hit in
+                    let lower = hit.path.lowercased()
+                    return !lower.contains("/dist-site/") && !lower.contains("/dist/") && !lower.contains("/public/llms")
+                }.prefix(8)).map { hit in
                     RetrievedChunk(
                         chunkID: hit.chunkID,
                         fileID: hit.fileID,
                         fileName: hit.fileName,
                         path: hit.path,
-                        text: hit.snippet,
+                        text: hit.snippet.isEmpty ? "Matched filename: \(hit.fileName)" : hit.snippet,
                         pageNumber: hit.pageNumber,
                         mediaTimestampMs: hit.mediaTimestampMs,
-                        lineStart: hit.lineStart,
-                        lineEnd: hit.lineEnd
+                        lineStart: hit.lineStart
                     )
                 }
             }

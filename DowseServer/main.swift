@@ -16,8 +16,7 @@ struct PairedSession: Codable {
 
 final class CompanionServer: @unchecked Sendable {
     private let database: BrainDatabase
-    private let searchEngine: SearchEngine
-    private let hybrid: HybridSearch
+    private let unifiedSearch: UnifiedSearch
     private let askEngine: AskEngine
     private let port: UInt16
     private let pairingCode: String
@@ -34,8 +33,7 @@ final class CompanionServer: @unchecked Sendable {
 
     init(database: BrainDatabase, port: UInt16, pairingCode: String) {
         self.database = database
-        self.searchEngine = SearchEngine(database: database)
-        self.hybrid = HybridSearch(database: database, embeddings: AppleNaturalLanguageEmbeddingProvider())
+        self.unifiedSearch = UnifiedSearch(database: database, embeddings: AppleNaturalLanguageEmbeddingProvider())
         self.askEngine = AskEngine(answerer: NativeAnswerGenerator())
         self.port = port
         self.pairingCode = pairingCode
@@ -237,108 +235,10 @@ final class CompanionServer: @unchecked Sendable {
             let q = (queryItems.first(where: { $0.name == "q" })?.value ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let kindFilter = (queryItems.first(where: { $0.name == "kind" })?.value ?? "all").lowercased()
             let limit = min(max(Int(queryItems.first(where: { $0.name == "limit" })?.value ?? "25") ?? 25, 1), 60)
-            let start = Date()
 
-            struct UnifiedHit: Sendable {
-                let fileID: String
-                let chunkID: String
-                let fileName: String
-                let path: String
-                let ext: String
-                let byteSize: Int64
-                let modifiedAt: Double
-                let snippet: String
-                let pageNumber: Int?
-                let lineStart: Int?
-                let mediaTimestampMs: Int?
-                let matchKind: String
-            }
-
-            // 1. Exact filename/path search FIRST (instant, zero false positives).
-            var seenFileIDs = Set<String>()
-            var combined: [UnifiedHit] = []
-
-            let nameHits = (try? searchEngine.search(query: q, limit: limit * 2)) ?? []
-            if !nameHits.isEmpty {
-                let ids = nameHits.map(\.id)
-                let metaMap: [String: (Int64, Double)] = (try? await database.queue.read { db in
-                    var map: [String: (Int64, Double)] = [:]
-                    for id in ids {
-                        if let row = try Row.fetchOne(db, sql: "SELECT byte_size, modified_at FROM files WHERE id = ?", arguments: [id]) {
-                            map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
-                        }
-                    }
-                    return map
-                }) ?? [:]
-
-                for hit in nameHits where seenFileIDs.insert(hit.id).inserted {
-                    let ext = ((hit.fileName as NSString).pathExtension).lowercased()
-                    guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: kindFilter) else { continue }
-                    let meta = metaMap[hit.id] ?? (hit.byteSize, 0)
-                    combined.append(UnifiedHit(
-                        fileID: hit.id,
-                        chunkID: hit.id,
-                        fileName: hit.fileName,
-                        path: hit.path,
-                        ext: ext,
-                        byteSize: meta.0,
-                        modifiedAt: meta.1,
-                        snippet: "",
-                        pageNumber: nil,
-                        lineStart: nil,
-                        mediaTimestampMs: nil,
-                        matchKind: "name"
-                    ))
-                }
-            }
-
-            // 2. Lexical chunk content search ONLY (no unfiltered vector junk when term is missing!).
-            let contentHits = (try? await hybrid.search(query: q, limit: limit * 2, includeVectorLeg: false).results) ?? []
-            if !contentHits.isEmpty {
-                let ids = contentHits.map(\.fileID).filter { !seenFileIDs.contains($0) }
-                let metaMap: [String: (Int64, Double)] = (try? await database.queue.read { db in
-                    var map: [String: (Int64, Double)] = [:]
-                    for id in ids {
-                        if let row = try Row.fetchOne(db, sql: "SELECT byte_size, modified_at FROM files WHERE id = ?", arguments: [id]) {
-                            map[id] = ((row["byte_size"] as Int64?) ?? 0, (row["modified_at"] as Double?) ?? 0)
-                        }
-                    }
-                    return map
-                }) ?? [:]
-
-                for hit in contentHits where seenFileIDs.insert(hit.fileID).inserted {
-                    let ext = ((hit.fileName as NSString).pathExtension).lowercased()
-                    guard Self.matchesKind(ext: ext, fileName: hit.fileName, filter: kindFilter) else { continue }
-                    let meta = metaMap[hit.fileID] ?? (0, 0)
-                    let cleanSnippet = hit.snippet.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                    combined.append(UnifiedHit(
-                        fileID: hit.fileID,
-                        chunkID: hit.chunkID,
-                        fileName: hit.fileName,
-                        path: hit.path,
-                        ext: ext,
-                        byteSize: meta.0,
-                        modifiedAt: meta.1,
-                        snippet: cleanSnippet.count >= 12 ? String(cleanSnippet.prefix(180)) : "",
-                        pageNumber: hit.pageNumber,
-                        lineStart: hit.lineStart,
-                        mediaTimestampMs: hit.mediaTimestampMs,
-                        matchKind: "content"
-                    ))
-                }
-            }
-
-            let latencyMs = Date().timeIntervalSince(start) * 1000
-            let qLower = q.lowercased()
-            let scored = combined.sorted { a, b in
-                let sa = Self.relevanceScore(fileName: a.fileName, path: a.path, ext: a.ext, matchKind: a.matchKind, query: qLower)
-                let sb = Self.relevanceScore(fileName: b.fileName, path: b.path, ext: b.ext, matchKind: b.matchKind, query: qLower)
-                if sa != sb { return sa > sb }
-                return a.modifiedAt > b.modifiedAt
-            }
-            let items: [[String: Any]] = scored.prefix(limit).map { hit in
-                let offloaded = Self.isICloudOffloaded(path: hit.path)
-                return [
+            let outcome = (try? await unifiedSearch.search(query: q, kindFilter: kindFilter, limit: limit)) ?? (hits: [], latencyMs: 0)
+            let items: [[String: Any]] = outcome.hits.map { hit in
+                [
                     "fileID": hit.fileID,
                     "chunkID": hit.chunkID,
                     "fileName": hit.fileName,
@@ -351,10 +251,10 @@ final class CompanionServer: @unchecked Sendable {
                     "lineStart": hit.lineStart as Any,
                     "mediaTimestampMs": hit.mediaTimestampMs as Any,
                     "matchKind": hit.matchKind,
-                    "isICloudOffloaded": offloaded
+                    "isICloudOffloaded": hit.isICloudOffloaded
                 ]
             }
-            sendJSON(connection, object: ["query": q, "latencyMs": (latencyMs * 10).rounded() / 10, "results": items])
+            sendJSON(connection, object: ["query": q, "latencyMs": outcome.latencyMs, "results": items])
 
         case ("GET", "/api/recent"):
             struct RecentRow: Sendable {
@@ -380,7 +280,7 @@ final class CompanionServer: @unchecked Sendable {
                 }
             }) ?? []
             let filtered = fetchedRows
-                .filter { Self.matchesKind(ext: $0.ext, fileName: $0.fileName, filter: kindFilter) }
+                .filter { UnifiedSearch.matchesKind(ext: $0.ext, fileName: $0.fileName, filter: kindFilter) }
                 .sorted { a, b in
                     let ta = IndexingPriority.tier(forPath: a.path)
                     let tb = IndexingPriority.tier(forPath: b.path)
@@ -402,21 +302,15 @@ final class CompanionServer: @unchecked Sendable {
             }
             let start = Date()
             let response = try? await askEngine.ask(question: question) { q in
+                let hits = (try? await self.unifiedSearch.search(query: q, limit: 12).hits) ?? []
                 var chunks: [RetrievedChunk] = []
-                var seen = Set<String>()
-                // 1. Filename matches first (catches iCloud dataless & PDF titles immediately).
-                let nameHits = (try? self.searchEngine.search(query: q, limit: 4)) ?? []
-                for hit in nameHits where seen.insert(hit.id).inserted {
-                    chunks.append(RetrievedChunk(chunkID: hit.id, fileID: hit.id, fileName: hit.fileName, path: hit.path, text: "Matched filename: \(hit.fileName)"))
-                }
-                // 2. Lexical chunk content hits (no dist-site / dist noise unless explicitly requested).
-                let hits = (try? await self.hybrid.search(query: q, limit: 12, includeVectorLeg: false).results) ?? []
-                for hit in hits where seen.insert(hit.chunkID).inserted {
+                for hit in hits {
                     let lowerPath = hit.path.lowercased()
                     if lowerPath.contains("/dist-site/") || lowerPath.contains("/dist/") || lowerPath.contains("/public/llms") {
                         continue
                     }
-                    chunks.append(RetrievedChunk(chunkID: hit.chunkID, fileID: hit.fileID, fileName: hit.fileName, path: hit.path, text: hit.snippet, pageNumber: hit.pageNumber, mediaTimestampMs: hit.mediaTimestampMs, lineStart: hit.lineStart, lineEnd: hit.lineEnd))
+                    let text = hit.snippet.isEmpty ? "Matched filename: \(hit.fileName)" : hit.snippet
+                    chunks.append(RetrievedChunk(chunkID: hit.chunkID, fileID: hit.fileID, fileName: hit.fileName, path: hit.path, text: text, pageNumber: hit.pageNumber, mediaTimestampMs: hit.mediaTimestampMs, lineStart: hit.lineStart))
                 }
                 return Array(chunks.prefix(8))
             }
@@ -456,7 +350,7 @@ final class CompanionServer: @unchecked Sendable {
                 return
             }
             let fileURL = URL(fileURLWithPath: record.path)
-            if Self.isICloudOffloaded(path: record.path) {
+            if UnifiedSearch.isICloudOffloaded(path: record.path) {
                 try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
                 sendJSON(connection, status: "202 Accepted", object: [
                     "status": "downloading_from_icloud",
@@ -478,18 +372,6 @@ final class CompanionServer: @unchecked Sendable {
         }
     }
 
-    private static func matchesKind(ext: String, fileName: String, filter: String) -> Bool {
-        let lower = fileName.lowercased()
-        switch filter {
-        case "pdf": return ext == "pdf"
-        case "img", "images": return ["png", "jpg", "jpeg", "heic", "webp", "gif", "tiff"].contains(ext)
-        case "screenshots": return lower.hasPrefix("screenshot") || lower.hasPrefix("screen shot") || lower.hasPrefix("cleanshot")
-        case "doc", "docs": return ["md", "txt", "rtf", "doc", "docx", "pages", "csv", "xlsx", "xls", "key"].contains(ext)
-        case "code": return ["swift", "py", "js", "ts", "tsx", "rs", "go", "c", "cpp", "h", "json", "sql", "sh", "kt"].contains(ext)
-        default: return true
-        }
-    }
-
     private static func mimeType(for fileName: String) -> String {
         switch (fileName as NSString).pathExtension.lowercased() {
         case "pdf": return "application/pdf"
@@ -505,41 +387,6 @@ final class CompanionServer: @unchecked Sendable {
         case "m4a": return "audio/mp4"
         default: return "application/octet-stream"
         }
-    }
-
-    private static func isICloudOffloaded(path: String) -> Bool {
-        let url = URL(fileURLWithPath: path)
-        guard let values = try? url.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
-              let status = values.ubiquitousItemDownloadingStatus else {
-            return false
-        }
-        return status == .notDownloaded
-    }
-
-    /// Relevance score prioritizing real user documents in ~/Documents & ~/Downloads
-    /// over code, repo fixtures, and UI mockup screenshots.
-    private static func relevanceScore(fileName: String, path: String, ext: String, matchKind: String, query: String) -> Int {
-        var score = 0
-        let lowerName = fileName.lowercased()
-        let lowerPath = path.lowercased()
-
-        // Match quality
-        if matchKind == "name" { score += 25 }
-        if !query.isEmpty && lowerName.contains(query) { score += 45 }
-
-        // File type priority (human documents > code > misc)
-        let humanDocs: Set<String> = ["pdf", "docx", "doc", "xlsx", "xls", "pptx", "ppt", "pages", "numbers", "key", "rtf", "csv"]
-        let codeFiles: Set<String> = ["swift", "ts", "tsx", "js", "jsx", "py", "cpp", "c", "h", "xml", "json", "jar", "kt", "rs", "go", "css", "html"]
-        if humanDocs.contains(ext) { score += 50 }
-        else if codeFiles.contains(ext) { score -= 30 }
-
-        // Folder priority (user folders > dev repos / mockup assets)
-        if lowerPath.contains("/documents/") || lowerPath.contains("/downloads/") { score += 25 }
-        if lowerPath.contains("/local-mac-brain/") || lowerPath.contains("/antigravity projects/") || lowerPath.contains("/docs/design/") || lowerPath.contains("sahayak-android") {
-            score -= 45
-        }
-        if lowerName.contains(".test.") || lowerName.contains("mock") { score -= 25 }
-        return score
     }
 
     private func loadSessions() -> [PairedSession] {
