@@ -4,7 +4,7 @@ A free, open-source, local-first macOS app built for **Apple Silicon** that find
 
 ## Native UI for Mac, iOS, and Android
 
-See the [design guide](Docs/DESIGN.md) for screen layouts, interaction states, accessibility, build instructions, and verification. The mobile apps live in [Companion](Companion/README.md) and run against a bundled sample library. Live Mac pairing and sync are pending. Downloadable preview builds in this local checkout are under `outputs/dowse-native-ui/`.
+See the [design guide](Docs/DESIGN.md) for screen layouts, interaction states, accessibility, build instructions, and verification, and [AGENTS.md](AGENTS.md) for the complete up-to-date engineering & API context. The mobile apps live in [Companion](Companion/README.md) and connect live to `dowse-server` (`v1.3.0`) over Wi-Fi or Tailscale (with an offline Face ID **Vault** on iOS).
 
 ## What's built (v1.0 — Apple Silicon Mac app)
 

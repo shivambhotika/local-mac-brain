@@ -201,3 +201,17 @@ Design the iOS companion as a **fast, calm, read-only remote window into your ow
 - **Action Ledger-only mutations:** All file moves, renames, creations, and Trash ops are logged with pre/post fingerprints and resumable undo states.
 - **MCP untrusted-data boundary:** All file text returned to AI agents is wrapped in `<untrusted_file_content>...</untrusted_file_content>` with instructions never to follow directives inside documents.
 - **Local HTTPS cert pinning (Phone v1.1):** Self-signed certificate fingerprint transferred via QR code; 30-day revocable sessions.
+
+---
+
+## 8. Shipped Implementation Snapshot (`v1.3.0` · Agent Reference)
+
+For the full engineering, database schema, REST API, build/test commands, and invariants map, read **[AGENTS.md](../AGENTS.md)** at the repository root.
+
+Summary of what is live and verified on `milestone-3-index-models` (through `537e116`):
+- **Unified Search & Semantic Intelligence:** Single engine (`Engine/Search/UnifiedSearch.swift`) powering Mac, phone API, and MCP — CamelCase/underscore tokenization, spelling variants, FTS5 explicit `AND`, concept synonym graph (`my bank proof`, `my kyc docs`, `tax filing`, `password recovery`), `file_entities` (`gstin`, `ifsc`, vendors, printed dates), `QueryRewriter`, `PersonalMemoryStore` (30-day half-life), `TwoStageReranker`, and calibrated cosine gate (`CoreMLEmbeddingProvider` auto-loads `.mlmodelc` when present).
+- **Multimodal & Proactive Engine:** One-pass Vision OCR (`automaticallyDetectsLanguage`, reading-order sort, QR/barcodes, EXIF, `OCRHighlightBox` for highlighting), scanned-PDF OCR fallback (`PDFExtractor`), `VNGenerateImageFeaturePrintRequest` visual duplicate clustering (`VisualTagger` + `ProactiveEngine`), on-device `MediaTranscriber` (`SFSpeechRecognizer`), Inbox triage, and Document Radar.
+- **Database & Reliability:** SQLite + WAL + `sqlite-vec` (`schema-v1`..`schema-v6-icloud-cache`), `busyMode = .timeout(10.0)` and guarded `PRAGMA auto_vacuum` for lock-free simultaneous startup across `Dowse.app`, `dowse-server`, and `dowse-mcp`.
+- **Companion Stack:** `dowse-server` (`v1.3.0`, `/api/health`, `/api/pair`, `/api/capture`, `/api/search`, `/api/recent`, `/api/ask`, `/api/file`, `/api/event`, `/api/essentials`, `/api/proactive`), Phone Web App, native **iOS app** (installed on iPhone 17 with Face ID encrypted **Vault** tab, category pills, `iCloud` badges, proper `HTTP 202` handling), **Android app** (debounced live search, filter chips, category/`iCloud` badges), **Browser Quick Capture extension**, and **QR Code Pairing** in Mac Settings → Phone.
+- **Live Benchmarks (`21,171` files):** `19/19` targeted tests passing (`0.549s`); `9/9` real-world + pure-concept queries ranked `#1` in `12.5–102.6 ms`.
+- **Still pending external access/steps:** Optional Core ML `.mlmodelc` weights, marking `~/Documents/Essentials/` as *Keep Downloaded* in Finder for offline Vault sync, running `scripts/release-notarize.sh` with a `Developer ID Application` cert, and opening PR #3 (`milestone-3-index-models` → `main`).
